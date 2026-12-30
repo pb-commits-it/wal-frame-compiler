@@ -1,0 +1,583 @@
+#![cfg(feature = "mutants")]
+
+mod common;
+
+use common::{
+    build_untrusted_4gib_len_payload_and_wal, bytes_to_hex, hex_to_bytes, load_fixtures,
+    parse_hex_u32, run_cli, run_cli_under_vsz_cap, run_cli_with_env, wide_schema_text,
+    write_wide_64mib_segment, TempDir,
+};
+use wal_frame_compiler::crc32c::{crc32c, mask_crc};
+use wal_frame_compiler::mutant::{with_mutant, Mutant, MUTANT_ENV_VAR};
+
+fn fixture_schema(id: &str) -> String {
+    load_fixtures()
+        .req("schema_vectors")
+        .as_arr()
+        .iter()
+        .find(|s| s.req("id").as_str() == id)
+        .unwrap()
+        .req("schema_text")
+        .as_str()
+        .to_string()
+}
+
+fn fixture_wal(id: &str) -> Vec<u8> {
+    hex_to_bytes(
+        load_fixtures()
+            .req("wal_vectors")
+            .as_arr()
+            .iter()
+            .find(|v| v.req("id").as_str() == id)
+            .unwrap()
+            .req("wal_hex")
+            .as_str(),
+    )
+}
+
+#[test]
+fn ieee_crc32_polynomial_mutant_goes_red() {
+    let fx = load_fixtures();
+    let crc02 = &fx.req("crc_vectors").as_arr()[1]; // "123456789"
+    let data = hex_to_bytes(crc02.req("input_hex").as_str());
+    let exp_raw = parse_hex_u32(crc02.req("expected_raw_crc32c").as_str());
+
+    // Green baseline
+    assert_eq!(crc32c(&data), exp_raw);
+
+    // Red on IEEE 802.3 polynomial mutant
+    let mut_raw = with_mutant(Mutant::IeeeCrc32Poly, || crc32c(&data));
+    assert_ne!(mut_raw, exp_raw, "IeeeCrc32Poly mutant must break CRC-02");
+
+    // WAL-V02 fails CLI recovery under IeeeCrc32Poly mutant
+    let tmp = TempDir::new("mutant-ieee-crc");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    let wp = tmp.write_file("v02.wal", &fixture_wal("WAL-V02"));
+    let r = run_cli_with_env(
+        &[
+            "recover",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            wp.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        None,
+        &[(MUTANT_ENV_VAR, Mutant::IeeeCrc32Poly.as_str())],
+    );
+    assert_ne!(
+        r.exit_code,
+        Some(0),
+        "IeeeCrc32Poly mutant must break WAL-V02"
+    );
+}
+
+#[test]
+fn unmasked_crc_mutant_goes_red() {
+    let fx = load_fixtures();
+    let crc01 = &fx.req("crc_vectors").as_arr()[0];
+    let exp_masked = parse_hex_u32(crc01.req("expected_masked_crc32c").as_str());
+    assert_eq!(mask_crc(crc32c(b"")), exp_masked);
+
+    let mut_masked = with_mutant(Mutant::UnmaskedCrc, || mask_crc(crc32c(b"")));
+    assert_ne!(
+        mut_masked, exp_masked,
+        "UnmaskedCrc mutant must break CRC-01 masking"
+    );
+
+    let tmp = TempDir::new("mutant-unmasked-crc");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    let wp = tmp.write_file("v03.wal", &fixture_wal("WAL-V03"));
+    let r = run_cli_with_env(
+        &[
+            "recover",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            wp.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        None,
+        &[(MUTANT_ENV_VAR, Mutant::UnmaskedCrc.as_str())],
+    );
+    assert_ne!(
+        r.exit_code,
+        Some(0),
+        "UnmaskedCrc mutant must break WAL-V03"
+    );
+}
+
+#[test]
+fn off_by_one_leftover_le_7_mutant_goes_red() {
+    let tmp = TempDir::new("mutant-pad-leftover-7");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    let ndjson = concat!(
+        "{\"record\":\"Put\",\"fields\":{\"key\":\"k\",\"value\":\"3132333435\"}}\n",
+        "{\"record\":\"Delete\",\"fields\":{\"key\":\"x\"}}\n"
+    );
+    let expected_hex = bytes_to_hex(&fixture_wal("WAL-V03"));
+
+    // Green baseline matches WAL-V03 byte-for-byte
+    let green = run_cli(
+        &[
+            "encode",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            "-",
+            "--out",
+            "-",
+        ],
+        Some(ndjson.as_bytes()),
+    );
+    assert_eq!(green.exit_code, Some(0));
+    assert_eq!(bytes_to_hex(&green.stdout), expected_hex);
+
+    // PadAtLeftoverSeven mutant pads 7 zeros instead of 0-len FIRST
+    let red = run_cli_with_env(
+        &[
+            "encode",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            "-",
+            "--out",
+            "-",
+        ],
+        Some(ndjson.as_bytes()),
+        &[(MUTANT_ENV_VAR, Mutant::PadAtLeftoverSeven.as_str())],
+    );
+    assert_ne!(
+        bytes_to_hex(&red.stdout),
+        expected_hex,
+        "PadAtLeftoverSeven mutant must break WAL-V03 exact framing"
+    );
+}
+
+#[test]
+fn missing_crc_verification_mutant_goes_red() {
+    let tmp = TempDir::new("mutant-skip-crc");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    for (id, expected_green_exit) in [("WAL-C01", 11), ("WAL-C02A", 10), ("WAL-C03", 10)] {
+        let wp = tmp.write_file(&format!("{id}.wal"), &fixture_wal(id));
+        let green = run_cli(
+            &[
+                "recover",
+                "--schema",
+                sp.to_str().unwrap(),
+                "--input",
+                wp.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+            None,
+        );
+        assert_eq!(green.exit_code, Some(expected_green_exit));
+
+        let red = run_cli_with_env(
+            &[
+                "recover",
+                "--schema",
+                sp.to_str().unwrap(),
+                "--input",
+                wp.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+            None,
+            &[(MUTANT_ENV_VAR, Mutant::SkipCrcVerify.as_str())],
+        );
+        assert_eq!(
+            red.exit_code,
+            Some(0),
+            "SkipCrcVerify mutant should falsely accept {id} as clean"
+        );
+    }
+}
+
+#[test]
+fn missing_atomic_rewind_mutant_goes_red() {
+    let tmp = TempDir::new("mutant-skip-rewind");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    for id in ["WAL-T03", "WAL-T04", "WAL-T08"] {
+        let wp = tmp.write_file(&format!("{id}.wal"), &fixture_wal(id));
+        let green = run_cli(
+            &[
+                "recover",
+                "--schema",
+                sp.to_str().unwrap(),
+                "--input",
+                wp.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+            None,
+        );
+        assert_eq!(green.stdout_json().req("clean_prefix_bytes").as_usize(), 64);
+
+        let red = run_cli_with_env(
+            &[
+                "recover",
+                "--schema",
+                sp.to_str().unwrap(),
+                "--input",
+                wp.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+            None,
+            &[(MUTANT_ENV_VAR, Mutant::SkipAtomicRewind.as_str())],
+        );
+        assert_ne!(
+            red.stdout_json().req("clean_prefix_bytes").as_usize(),
+            64,
+            "SkipAtomicRewind mutant must fail to rewind clean_prefix_bytes on {id}"
+        );
+    }
+}
+
+#[test]
+fn permissive_interior_recovery_mutant_goes_red() {
+    let tmp = TempDir::new("mutant-permissive-interior");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    for (id, mode) in [
+        ("WAL-C01", "strict"),
+        ("WAL-C01B", "tolerate-corrupt-tail"),
+        ("WAL-C04", "strict"),
+        ("WAL-C05", "strict"),
+        ("WAL-C15", "strict"),
+    ] {
+        let wp = tmp.write_file(&format!("{id}.wal"), &fixture_wal(id));
+        let green = run_cli(
+            &[
+                "recover",
+                "--schema",
+                sp.to_str().unwrap(),
+                "--input",
+                wp.to_str().unwrap(),
+                "--mode",
+                mode,
+                "--format",
+                "json",
+            ],
+            None,
+        );
+        assert_eq!(green.exit_code, Some(11));
+
+        let red = run_cli_with_env(
+            &[
+                "recover",
+                "--schema",
+                sp.to_str().unwrap(),
+                "--input",
+                wp.to_str().unwrap(),
+                "--mode",
+                mode,
+                "--format",
+                "json",
+            ],
+            None,
+            &[(MUTANT_ENV_VAR, Mutant::PermissiveInteriorCorrupt.as_str())],
+        );
+        assert_ne!(
+            red.exit_code,
+            Some(11),
+            "PermissiveInteriorCorrupt mutant must misclassify interior fault {id}"
+        );
+    }
+}
+
+#[test]
+fn inverted_eof_before_block_bounds_precedence_mutant_goes_red() {
+    let tmp = TempDir::new("mutant-invert-bounds");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    let wp = tmp.write_file("c06.wal", &fixture_wal("WAL-C06"));
+
+    let green = run_cli(
+        &[
+            "recover",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            wp.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(green.exit_code, Some(10));
+    assert_eq!(
+        green.stdout_json().req("stop_reason").req("code").as_str(),
+        "E_FRAME_LENGTH_EXCEEDS_BLOCK"
+    );
+
+    let red = run_cli_with_env(
+        &[
+            "recover",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            wp.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        None,
+        &[(MUTANT_ENV_VAR, Mutant::InvertEofBeforeBlockBounds.as_str())],
+    );
+    assert_eq!(
+        red.exit_code,
+        Some(4),
+        "InvertEofBeforeBlockBounds mutant must misclassify WAL-C06 as torn_tail"
+    );
+    assert_eq!(
+        red.stdout_json().req("stop_reason").req("code").as_str(),
+        "TORN_PAYLOAD_EOF"
+    );
+}
+
+#[test]
+fn unchecked_trailer_nonzero_mutant_goes_red() {
+    let tmp = TempDir::new("mutant-skip-trailer");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    let wp = tmp.write_file("c04.wal", &fixture_wal("WAL-C04"));
+
+    let green = run_cli(
+        &[
+            "recover",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            wp.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(green.exit_code, Some(11));
+
+    let red = run_cli_with_env(
+        &[
+            "recover",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            wp.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        None,
+        &[(MUTANT_ENV_VAR, Mutant::SkipTrailerZeroCheck.as_str())],
+    );
+    assert_eq!(
+        red.exit_code,
+        Some(0),
+        "SkipTrailerZeroCheck mutant must falsely accept WAL-C04"
+    );
+}
+
+#[test]
+fn skip_canonical_decode_mutant_goes_red() {
+    let tmp = TempDir::new("mutant-skip-decode");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    for id in [
+        "WAL-C09", "WAL-C10", "WAL-C11", "WAL-C12", "WAL-C13", "WAL-C15", "WAL-C17",
+    ] {
+        let wp = tmp.write_file(&format!("{id}.wal"), &fixture_wal(id));
+        let red = run_cli_with_env(
+            &[
+                "recover",
+                "--schema",
+                sp.to_str().unwrap(),
+                "--input",
+                wp.to_str().unwrap(),
+                "--format",
+                "json",
+            ],
+            None,
+            &[(MUTANT_ENV_VAR, Mutant::SkipLogicalDecode.as_str())],
+        );
+        assert_eq!(
+            red.exit_code,
+            Some(0),
+            "SkipLogicalDecode mutant must bypass logical decode on {id}"
+        );
+    }
+}
+
+#[test]
+fn ignore_recovery_mode_mutant_goes_red() {
+    let tmp = TempDir::new("mutant-ignore-mode");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    for id in ["WAL-C02B", "WAL-C16B"] {
+        let wp = tmp.write_file(&format!("{id}.wal"), &fixture_wal(id));
+        let green = run_cli(
+            &[
+                "recover",
+                "--schema",
+                sp.to_str().unwrap(),
+                "--input",
+                wp.to_str().unwrap(),
+                "--mode",
+                "tolerate-corrupt-tail",
+                "--format",
+                "json",
+            ],
+            None,
+        );
+        assert_eq!(green.exit_code, Some(4));
+
+        let red = run_cli_with_env(
+            &[
+                "recover",
+                "--schema",
+                sp.to_str().unwrap(),
+                "--input",
+                wp.to_str().unwrap(),
+                "--mode",
+                "tolerate-corrupt-tail",
+                "--format",
+                "json",
+            ],
+            None,
+            &[(MUTANT_ENV_VAR, Mutant::IgnoreRecoveryMode.as_str())],
+        );
+        assert_eq!(
+            red.exit_code,
+            Some(10),
+            "IgnoreRecoveryMode mutant must break tolerate-corrupt-tail on {id}"
+        );
+    }
+}
+
+#[test]
+fn untrusted_prealloc_mutant_aborts_under_vsz_cap() {
+    let tmp = TempDir::new("mutant-untrusted-prealloc");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    let (_, wal) = build_untrusted_4gib_len_payload_and_wal();
+    let wp = tmp.write_file("untrusted_len.wal", &wal);
+
+    let red = run_cli_under_vsz_cap(
+        1_048_576,
+        &[
+            "recover",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            wp.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        None,
+        &[(MUTANT_ENV_VAR, Mutant::UntrustedPrealloc.as_str())],
+    );
+    assert_ne!(
+        red.exit_code,
+        Some(10),
+        "UntrustedPrealloc mutant must OOM-abort under 1 GiB ulimit -v instead of returning clean exit 10"
+    );
+}
+
+#[test]
+fn missing_rust_keyword_check_mutant_goes_red() {
+    let sch_r08 = fixture_schema("SCH-R08");
+    let green = run_cli(
+        &["validate-schema", "--schema", "-", "--format", "json"],
+        Some(sch_r08.as_bytes()),
+    );
+    assert_eq!(green.exit_code, Some(3));
+
+    let red = run_cli_with_env(
+        &["validate-schema", "--schema", "-", "--format", "json"],
+        Some(sch_r08.as_bytes()),
+        &[(MUTANT_ENV_VAR, Mutant::SkipRustKeywordCheck.as_str())],
+    );
+    assert_eq!(
+        red.exit_code,
+        Some(0),
+        "SkipRustKeywordCheck mutant must falsely accept Rust keyword 'unsafe' in SCH-R08"
+    );
+}
+
+#[test]
+fn missing_decoded_field_cap_mutant_aborts_under_vsz_cap() {
+    let tmp = TempDir::new("mutant-skip-field-cap");
+    let sp = tmp.write_file("wide.walschema", wide_schema_text().as_bytes());
+    let wp = tmp.path().join("wide.wal");
+    let _ = write_wide_64mib_segment(&wp);
+
+    let red = run_cli_under_vsz_cap(
+        1_048_576,
+        &[
+            "recover",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            wp.to_str().unwrap(),
+            "--format",
+            "json",
+        ],
+        None,
+        &[(MUTANT_ENV_VAR, Mutant::SkipDecodedFieldCap.as_str())],
+    );
+    assert_ne!(
+        red.exit_code,
+        Some(2),
+        "SkipDecodedFieldCap mutant must OOM-abort under 1 GiB ulimit -v instead of exiting cleanly with exit 2"
+    );
+}
+
+#[test]
+fn missing_encode_segment_cap_and_non_atomic_stdout_goes_red() {
+    let tmp = TempDir::new("mutant-skip-encode-cap");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+    let line = "{\"record\":\"Commit\",\"fields\":{\"tx_id\":1,\"durable\":true}}\n";
+    let input_2731 = line.repeat(2_731);
+
+    let red_cap = run_cli_with_env(
+        &[
+            "encode",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            "-",
+            "--out",
+            "-",
+        ],
+        Some(input_2731.as_bytes()),
+        &[(
+            MUTANT_ENV_VAR,
+            Mutant::SkipEncodeSegmentCapAndStream.as_str(),
+        )],
+    );
+    assert_eq!(
+        red_cap.exit_code,
+        Some(0),
+        "SkipEncodeSegmentCapAndStream mutant must bypass max_segment_bytes cap on 2731 Commit records"
+    );
+    assert_eq!(red_cap.stdout.len(), 65_546);
+
+    // Also non-atomic stdout leak on invalid line 2
+    let bad_two = format!("{line}{{not json}}\n");
+    let red_leak = run_cli_with_env(
+        &[
+            "encode",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            "-",
+            "--out",
+            "-",
+        ],
+        Some(bad_two.as_bytes()),
+        &[(
+            MUTANT_ENV_VAR,
+            Mutant::SkipEncodeSegmentCapAndStream.as_str(),
+        )],
+    );
+    assert!(
+        !red_leak.stdout.is_empty(),
+        "SkipEncodeSegmentCapAndStream mutant must leak line 1 bytes on --out - before failing line 2"
+    );
+}

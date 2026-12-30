@@ -1,0 +1,1069 @@
+{
+  "metadata": {
+    "project": "wal-frame-compiler",
+    "origin": "deterministic reference test vectors",
+    "crc_standard": {
+      "algorithm": "CRC-32C (Castagnoli, RFC 3720 / iSCSI)",
+      "reflected_poly": "0x82f63b78",
+      "normal_poly": "0x1edc6f41",
+      "init": "0xffffffff",
+      "xorout": "0xffffffff",
+      "rocksdb_mask_delta": "0xa282ead8",
+      "rocksdb_mask_formula": "(((crc >> 15) | (crc << 17)) + 0xa282ead8) mod 2^32"
+    }
+  },
+  "crc_vectors": [
+    {
+      "id": "CRC-01",
+      "description": "Empty input (proves RocksDB mask prevents all-zero phantom CRC)",
+      "input_hex": "",
+      "expected_raw_crc32c": "0x00000000",
+      "expected_masked_crc32c": "0xa282ead8",
+      "expected_masked_le_hex": "d8ea82a2",
+      "contrast_ieee_crc32": "0x00000000"
+    },
+    {
+      "id": "CRC-02",
+      "description": "RFC 3720 standard ASCII check vector '123456789'",
+      "input_hex": "313233343536373839",
+      "expected_raw_crc32c": "0xe3069283",
+      "expected_masked_crc32c": "0xc78ab0e5",
+      "expected_masked_le_hex": "e5b08ac7",
+      "contrast_ieee_crc32": "0xcbf43926"
+    },
+    {
+      "id": "CRC-03",
+      "description": "RFC 3720 B.4 vector: 32 bytes of 0x00",
+      "input_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expected_raw_crc32c": "0x8a9136aa",
+      "expected_masked_crc32c": "0x0fd7fffa",
+      "expected_masked_le_hex": "faffd70f",
+      "contrast_ieee_crc32": "0x190a55ad"
+    },
+    {
+      "id": "CRC-04",
+      "description": "RFC 3720 B.4 vector: 32 bytes of 0xFF",
+      "input_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "expected_raw_crc32c": "0x62a8ab43",
+      "expected_masked_crc32c": "0xf909b029",
+      "expected_masked_le_hex": "29b009f9",
+      "contrast_ieee_crc32": "0xff6cab0b"
+    },
+    {
+      "id": "CRC-05",
+      "description": "RFC 3720 B.4 vector: 32 ascending bytes 0x00..0x1F",
+      "input_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "expected_raw_crc32c": "0x46dd794e",
+      "expected_masked_crc32c": "0x951f7892",
+      "expected_masked_le_hex": "92781f95",
+      "contrast_ieee_crc32": "0x91267e8a"
+    },
+    {
+      "id": "CRC-06",
+      "description": "RFC 3720 B.4 vector: 32 descending bytes 0x1F..0x00",
+      "input_hex": "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100",
+      "expected_raw_crc32c": "0x113fdb5c",
+      "expected_masked_crc32c": "0x593b0d57",
+      "expected_masked_le_hex": "570d3b59",
+      "contrast_ieee_crc32": "0x9ab0ef72"
+    },
+    {
+      "id": "CRC-07",
+      "description": "Empty FULL fragment CRC input [0x01]",
+      "input_hex": "01",
+      "expected_raw_crc32c": "0xa016d052",
+      "expected_masked_crc32c": "0x43282b05",
+      "expected_masked_le_hex": "052b2843",
+      "contrast_ieee_crc32": "0xa505df1b"
+    },
+    {
+      "id": "CRC-08",
+      "description": "Empty FIRST fragment CRC input [0x02] (exact leftover == 7 boundary)",
+      "input_hex": "02",
+      "expected_raw_crc32c": "0xb34623a6",
+      "expected_masked_crc32c": "0xe9d05164",
+      "expected_masked_le_hex": "6451d0e9",
+      "contrast_ieee_crc32": "0x3c0c8ea1"
+    }
+  ],
+  "schema_vectors": [
+    {
+      "id": "SCH-V01",
+      "kind": "valid",
+      "description": "Reference kv_wal schema with block_size=32 for byte-exact multi-block worked examples",
+      "schema_text": "schema kv_wal;\nversion 1;\nblock_size 32;\nmax_record_bytes 4096;\nmax_segment_bytes 65536;\nrecord Put @1 { key: utf8(max=64); value: bytes(max=256); }\nrecord Delete @2 { key: utf8(max=64); }\nrecord Commit @3 { tx_id: u64; durable: bool; }\n",
+      "expected": {
+        "exit_code": 0,
+        "schema": "kv_wal",
+        "version": 1,
+        "block_size": 32,
+        "max_record_bytes": 4096,
+        "max_segment_bytes": 65536,
+        "canonical_bytes": 237,
+        "schema_crc32c": "0x4ccb603a",
+        "records": [
+          { "name": "Put", "tag": 1, "min_encoded_bytes": 12, "max_encoded_bytes": 332 },
+          { "name": "Delete", "tag": 2, "min_encoded_bytes": 8, "max_encoded_bytes": 72 },
+          { "name": "Commit", "tag": 3, "min_encoded_bytes": 13, "max_encoded_bytes": 13 }
+        ]
+      }
+    },
+    {
+      "id": "SCH-V02",
+      "kind": "valid",
+      "description": "Production canonical RocksDB 32 KiB block_size schema with defaults resolved",
+      "schema_text": "schema kv_wal_32k;\nversion 1;\nrecord Put @1 { key: utf8(max=256); value: bytes(max=65536); }\nrecord Delete @2 { key: utf8(max=256); }\nrecord Commit @3 { tx_id: u64; durable: bool; }\n",
+      "expected": {
+        "exit_code": 0,
+        "schema": "kv_wal_32k",
+        "version": 1,
+        "block_size": 32768,
+        "max_record_bytes": 1048576,
+        "max_segment_bytes": 67108864,
+        "canonical_bytes": 254,
+        "schema_crc32c": "0x5d4246f7",
+        "records": [
+          { "name": "Put", "tag": 1, "min_encoded_bytes": 12, "max_encoded_bytes": 65804 },
+          { "name": "Delete", "tag": 2, "min_encoded_bytes": 8, "max_encoded_bytes": 264 },
+          { "name": "Commit", "tag": 3, "min_encoded_bytes": 13, "max_encoded_bytes": 13 }
+        ]
+      }
+    },
+    {
+      "id": "SCH-V03",
+      "kind": "valid",
+      "description": "Negative control: valid zero-field marker record (4-byte envelope only)",
+      "schema_text": "schema marker_only;\nversion 1;\nrecord SyncMarker @7 {}\n",
+      "expected": {
+        "exit_code": 0,
+        "schema": "marker_only",
+        "version": 1,
+        "block_size": 32768,
+        "max_record_bytes": 1048576,
+        "max_segment_bytes": 67108864,
+        "canonical_bytes": 127,
+        "schema_crc32c": "0x2bf02b6a",
+        "records": [
+          { "name": "SyncMarker", "tag": 7, "min_encoded_bytes": 4, "max_encoded_bytes": 4 }
+        ]
+      }
+    },
+    {
+      "id": "SCH-V04",
+      "kind": "valid",
+      "description": "Valid schema exercising all 8 supported field types (bool, u8, u16, u32, u64, i64, bytes, utf8)",
+      "schema_text": "schema all_types_wal;\nversion 1;\nblock_size 64;\nmax_record_bytes 4096;\nmax_segment_bytes 65536;\nrecord AllTypes @1 { flag: bool; v_u8: u8; v_u16: u16; v_u32: u32; v_u64: u64; v_i64: i64; raw: bytes(max=32); text: utf8(max=32); }\n",
+      "expected": {
+        "exit_code": 0,
+        "schema": "all_types_wal",
+        "version": 1,
+        "block_size": 64,
+        "max_record_bytes": 4096,
+        "max_segment_bytes": 65536,
+        "canonical_bytes": 229,
+        "schema_crc32c": "0xbeb84b97",
+        "records": [
+          { "name": "AllTypes", "tag": 1, "min_encoded_bytes": 36, "max_encoded_bytes": 100 }
+        ]
+      }
+    },
+    {
+      "id": "SCH-R01",
+      "kind": "reject",
+      "description": "Non-power-of-two block_size (48) rejected",
+      "schema_text": "schema bad_bs;\nversion 1;\nblock_size 48;\nrecord Ping @1 { n: u32; }\n",
+      "expected": {
+        "exit_code": 3,
+        "error_code": "E_SCHEMA_INVALID_BLOCK_SIZE"
+      }
+    },
+    {
+      "id": "SCH-R02",
+      "kind": "reject",
+      "description": "Sub-minimum block_size (16 < 32) rejected",
+      "schema_text": "schema tiny_bs;\nversion 1;\nblock_size 16;\nrecord Ping @1 { n: u32; }\n",
+      "expected": {
+        "exit_code": 3,
+        "error_code": "E_SCHEMA_INVALID_BLOCK_SIZE"
+      }
+    },
+    {
+      "id": "SCH-R03",
+      "kind": "reject",
+      "description": "Forbidden zero record tag @0 rejected",
+      "schema_text": "schema bad_tag;\nversion 1;\nrecord Zero @0 { n: u8; }\n",
+      "expected": {
+        "exit_code": 3,
+        "error_code": "E_SCHEMA_INVALID_TAG"
+      }
+    },
+    {
+      "id": "SCH-R04",
+      "kind": "reject",
+      "description": "Duplicate record tag @1 rejected",
+      "schema_text": "schema dup_tag;\nversion 1;\nrecord A @1 { x: u8; }\nrecord B @1 { y: u8; }\n",
+      "expected": {
+        "exit_code": 3,
+        "error_code": "E_SCHEMA_DUPLICATE_TAG"
+      }
+    },
+    {
+      "id": "SCH-R05",
+      "kind": "reject",
+      "description": "Compile-time record max_encoded_bytes (4+4+60=68) exceeds max_record_bytes (64)",
+      "schema_text": "schema over_rec;\nversion 1;\nblock_size 32;\nmax_record_bytes 64;\nrecord Big @1 { payload: bytes(max=60); }\n",
+      "expected": {
+        "exit_code": 3,
+        "error_code": "E_SCHEMA_RECORD_EXCEEDS_MAX"
+      }
+    },
+    {
+      "id": "SCH-R06",
+      "kind": "reject",
+      "description": "DSL reserved keyword 'record' used as field name rejected",
+      "schema_text": "schema bad_kw;\nversion 1;\nrecord Item @1 { record: u32; }\n",
+      "expected": {
+        "exit_code": 3,
+        "error_code": "E_SCHEMA_RESERVED_IDENT"
+      }
+    },
+    {
+      "id": "SCH-R07",
+      "kind": "reject",
+      "description": "Compile-time minimum physical framed size (64 + 3*7 = 85 B) exceeds max_segment_bytes (64 B)",
+      "schema_text": "schema over_seg;\nversion 1;\nblock_size 32;\nmax_record_bytes 64;\nmax_segment_bytes 64;\nrecord Big @1 { payload: bytes(max=56); }\n",
+      "expected": {
+        "exit_code": 3,
+        "error_code": "E_SCHEMA_RECORD_EXCEEDS_SEGMENT"
+      }
+    },
+    {
+      "id": "SCH-R08",
+      "kind": "reject",
+      "description": "Rust reserved keyword 'unsafe' used as field name rejected (prevents emit-rust injection/breakage)",
+      "schema_text": "schema rust_kw;\nversion 1;\nrecord Item @1 { unsafe: u32; }\n",
+      "expected": {
+        "exit_code": 3,
+        "error_code": "E_SCHEMA_RESERVED_IDENT"
+      }
+    },
+    {
+      "id": "SCH-R09",
+      "kind": "reject",
+      "description": "Header-only schema with zero record declarations is rejected with E_SCHEMA_NO_RECORDS",
+      "schema_text": "schema empty_recs;\nversion 1;\n",
+      "expected": {
+        "exit_code": 3,
+        "error_code": "E_SCHEMA_NO_RECORDS"
+      }
+    }
+  ],
+  "wal_vectors": [
+    {
+      "id": "WAL-V01",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Negative control: empty 0-byte WAL segment recovers cleanly with 0 records",
+      "wal_hex": "",
+      "expected": {
+        "classification": "clean",
+        "exit_code": 0,
+        "file_bytes": 0,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": 0,
+        "fragments_read": 0,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "records": [],
+        "stop_reason": null
+      }
+    },
+    {
+      "id": "WAL-V02",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Worked Example 1: 4-record, 5-block (140 B) segment with FULL, FIRST+LAST, 4-byte 0x00 trailer, and 3-block FIRST+MIDDLE+LAST",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee00500043132333435",
+      "expected": {
+        "classification": "clean",
+        "exit_code": 0,
+        "file_bytes": 140,
+        "clean_prefix_bytes": 140,
+        "dropped_tail_bytes": 0,
+        "fragments_read": 7,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 4,
+        "records": [
+          {
+            "index": 0,
+            "start_offset": 0,
+            "end_offset": 20,
+            "fragment_count": 1,
+            "record": "Commit",
+            "fields": { "tx_id": 1, "durable": true }
+          },
+          {
+            "index": 1,
+            "start_offset": 20,
+            "end_offset": 44,
+            "fragment_count": 2,
+            "record": "Delete",
+            "fields": { "key": "k1" }
+          },
+          {
+            "index": 2,
+            "start_offset": 44,
+            "end_offset": 60,
+            "fragment_count": 1,
+            "record": "Delete",
+            "fields": { "key": "b" }
+          },
+          {
+            "index": 3,
+            "start_offset": 64,
+            "end_offset": 140,
+            "fragment_count": 3,
+            "record": "Put",
+            "fields": {
+              "key": "alpha",
+              "value": "3031323334353637383961626364656630313233343536373839616263646566303132333435"
+            }
+          }
+        ],
+        "stop_reason": null
+      }
+    },
+    {
+      "id": "WAL-V03",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Worked Example 2: exact leftover == 7 boundary emits 0-length FIRST fragment (6451d0e9000002) + LAST",
+      "wal_hex": "90cab62e12000101000100010000006b0500000031323334356451d0e9000002883a3775090004010002000100000078",
+      "expected": {
+        "classification": "clean",
+        "exit_code": 0,
+        "file_bytes": 48,
+        "clean_prefix_bytes": 48,
+        "dropped_tail_bytes": 0,
+        "fragments_read": 3,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 2,
+        "records": [
+          {
+            "index": 0,
+            "start_offset": 0,
+            "end_offset": 25,
+            "fragment_count": 1,
+            "record": "Put",
+            "fields": { "key": "k", "value": "3132333435" }
+          },
+          {
+            "index": 1,
+            "start_offset": 25,
+            "end_offset": 48,
+            "fragment_count": 2,
+            "record": "Delete",
+            "fields": { "key": "x" }
+          }
+        ],
+        "stop_reason": null
+      }
+    },
+    {
+      "id": "WAL-V04",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Worked Example 3: exact leftover == 6 boundary emits 6-byte 0x00 trailer padding + FULL in Block 1",
+      "wal_hex": "2dd3693213000101000100010000006b060000003132333435360000000000009e8a7471090001010002000100000078",
+      "expected": {
+        "classification": "clean",
+        "exit_code": 0,
+        "file_bytes": 48,
+        "clean_prefix_bytes": 48,
+        "dropped_tail_bytes": 0,
+        "fragments_read": 2,
+        "trailer_zero_bytes": 6,
+        "records_recovered": 2,
+        "records": [
+          {
+            "index": 0,
+            "start_offset": 0,
+            "end_offset": 26,
+            "fragment_count": 1,
+            "record": "Put",
+            "fields": { "key": "k", "value": "313233343536" }
+          },
+          {
+            "index": 1,
+            "start_offset": 32,
+            "end_offset": 48,
+            "fragment_count": 1,
+            "record": "Delete",
+            "fields": { "key": "x" }
+          }
+        ],
+        "stop_reason": null
+      }
+    },
+    {
+      "id": "WAL-V05",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Negative control: segment ending on a completed 4-byte 0x00 trailer at block boundary (WAL-V02[0..64])",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b209000101000200010000006200000000",
+      "expected": {
+        "classification": "clean",
+        "exit_code": 0,
+        "file_bytes": 64,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": 0,
+        "fragments_read": 4,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "records": [
+          { "index": 0, "start_offset": 0, "end_offset": 20, "fragment_count": 1, "record": "Commit", "fields": { "tx_id": 1, "durable": true } },
+          { "index": 1, "start_offset": 20, "end_offset": 44, "fragment_count": 2, "record": "Delete", "fields": { "key": "k1" } },
+          { "index": 2, "start_offset": 44, "end_offset": 60, "fragment_count": 1, "record": "Delete", "fields": { "key": "b" } }
+        ],
+        "stop_reason": null
+      }
+    },
+    {
+      "id": "WAL-V06",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Canonical lazy end-of-stream padding: encoding R0..R2 leaves 4 B in Block 1 and emits 60 B (no eager trailing 0x00 pad)",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062",
+      "expected": {
+        "classification": "clean",
+        "exit_code": 0,
+        "file_bytes": 60,
+        "clean_prefix_bytes": 60,
+        "dropped_tail_bytes": 0,
+        "fragments_read": 4,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 3,
+        "records": [
+          { "index": 0, "start_offset": 0, "end_offset": 20, "fragment_count": 1, "record": "Commit", "fields": { "tx_id": 1, "durable": true } },
+          { "index": 1, "start_offset": 20, "end_offset": 44, "fragment_count": 2, "record": "Delete", "fields": { "key": "k1" } },
+          { "index": 2, "start_offset": 44, "end_offset": 60, "fragment_count": 1, "record": "Delete", "fields": { "key": "b" } }
+        ],
+        "stop_reason": null
+      }
+    },
+    {
+      "id": "WAL-V07",
+      "schema_ref": "SCH-V04",
+      "mode": "strict",
+      "description": "Valid segment covering all 8 field types with boundary scalars (i64::MIN/MAX, u64/u32/u16/u8::MAX, 0), empty bytes/utf8, and multibyte UTF-8 'λ-wal-✓' (10 UTF-8 bytes)",
+      "wal_hex": "c9dc89f22e00010100010000ffffffffffffffffffffffffffffff0000000000000080000000000a000000cebb2d77616c2de29c9347e2c8d90400020100010097c4d04b24000401000000000000000000000000000000ffffffffffffff7f04000000deadbeef00000000",
+      "expected": {
+        "classification": "clean",
+        "exit_code": 0,
+        "file_bytes": 107,
+        "clean_prefix_bytes": 107,
+        "dropped_tail_bytes": 0,
+        "fragments_read": 3,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 2,
+        "records": [
+          {
+            "index": 0,
+            "start_offset": 0,
+            "end_offset": 53,
+            "fragment_count": 1,
+            "record": "AllTypes",
+            "fields": {
+              "flag": false,
+              "v_u8": 255,
+              "v_u16": 65535,
+              "v_u32": 4294967295,
+              "v_u64": 18446744073709551615,
+              "v_i64": -9223372036854775808,
+              "raw": "",
+              "text": "λ-wal-✓"
+            }
+          },
+          {
+            "index": 1,
+            "start_offset": 53,
+            "end_offset": 107,
+            "fragment_count": 2,
+            "record": "AllTypes",
+            "fields": {
+              "flag": true,
+              "v_u8": 0,
+              "v_u16": 0,
+              "v_u32": 0,
+              "v_u64": 0,
+              "v_i64": 9223372036854775807,
+              "raw": "deadbeef",
+              "text": ""
+            }
+          }
+        ],
+        "stop_reason": null
+      }
+    },
+    {
+      "id": "WAL-T01",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Torn tail: truncated 4-byte header at EOF (WAL-V02[0..68])",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be1",
+      "expected": {
+        "classification": "torn_tail",
+        "exit_code": 4,
+        "file_bytes": 68,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": 4,
+        "fragments_read": 4,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "stop_reason": { "code": "TORN_HEADER_EOF", "offset": 64, "block": 2, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-T02",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Torn tail: truncated FULL payload at EOF (WAL-V02[0..54], R2 declares 9 B with only 3 B present)",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002",
+      "expected": {
+        "classification": "torn_tail",
+        "exit_code": 4,
+        "file_bytes": 54,
+        "clean_prefix_bytes": 44,
+        "dropped_tail_bytes": 10,
+        "fragments_read": 3,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 2,
+        "stop_reason": { "code": "TORN_PAYLOAD_EOF", "offset": 44, "block": 1, "block_offset": 12 }
+      }
+    },
+    {
+      "id": "WAL-T03",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Torn tail: incomplete multi-block fragment chain (R3 FIRST+MIDDLE present, LAST missing at EOF; WAL-V02[0..128])",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630",
+      "expected": {
+        "classification": "torn_tail",
+        "exit_code": 4,
+        "file_bytes": 128,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": 64,
+        "fragments_read": 6,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "stop_reason": { "code": "TORN_FRAGMENT_CHAIN_EOF", "offset": 64, "block": 2, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-T04",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Torn tail: truncated LAST payload forces atomic rewind across 3 blocks to offset 64 (WAL-V02[0..137])",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee00500043132",
+      "expected": {
+        "classification": "torn_tail",
+        "exit_code": 4,
+        "file_bytes": 137,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": 73,
+        "fragments_read": 6,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "stop_reason": { "code": "TORN_PAYLOAD_EOF", "offset": 128, "block": 4, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-T05",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Torn tail: partial <7-byte zero trailer at EOF (2 of 4 zero bytes; WAL-V02[0..62])",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b20900010100020001000000620000",
+      "expected": {
+        "classification": "torn_tail",
+        "exit_code": 4,
+        "file_bytes": 62,
+        "clean_prefix_bytes": 60,
+        "dropped_tail_bytes": 2,
+        "fragments_read": 4,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 3,
+        "stop_reason": { "code": "TORN_PARTIAL_TRAILER_EOF", "offset": 60, "block": 1, "block_offset": 28 }
+      }
+    },
+    {
+      "id": "WAL-T06",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Torn tail: preallocated all-zero trailing block after clean records (WAL-V02[0..64] + 32x0x00)",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000000000000000000000000000000000000000000000000000000000000000000000",
+      "expected": {
+        "classification": "torn_tail",
+        "exit_code": 4,
+        "file_bytes": 96,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": 32,
+        "fragments_read": 4,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "stop_reason": { "code": "TORN_ZERO_TAIL_EOF", "offset": 64, "block": 2, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-T07",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Legacy 7-byte header observational limit: WAL-V02 || R4 (FULL Delete{key:''}, 155 B) with bit 4 of byte 132 flipped (len 0x05->0x15=21 <= 25, 128+7+21=156 > 155); observationally indistinguishable from EOF tear -> torn_tail (TORN_PAYLOAD_EOF @ 128) in both modes, truncating to 64 B",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee01500043132333435aea5a2680800010100020000000000",
+      "expected": {
+        "classification": "torn_tail",
+        "exit_code": 4,
+        "file_bytes": 155,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": 91,
+        "fragments_read": 6,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "stop_reason": { "code": "TORN_PAYLOAD_EOF", "offset": 128, "block": 4, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-T08",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Mid-record truncated header at EOF (TORN_HEADER_EOF): WAL-V02[0..100] (4/7 B of Block 3 MIDDLE header while R3 is in-flight) reports current fragment offset 96 while rewinding clean_prefix_bytes to 64",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a",
+      "expected": {
+        "classification": "torn_tail",
+        "exit_code": 4,
+        "file_bytes": 100,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": 36,
+        "fragments_read": 5,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "stop_reason": { "code": "TORN_HEADER_EOF", "offset": 96, "block": 3, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C01",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Forbidden mid-log corruption: 1-bit flip in R0 payload byte 19 (0x01->0x00) while R1..R3 follow",
+      "wal_hex": "023cda640d0001010003000100000000000000009f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee00500043132333435",
+      "expected": {
+        "classification": "corrupt_interior",
+        "exit_code": 11,
+        "file_bytes": 140,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 0,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": {
+          "code": "E_FRAME_CRC_MISMATCH",
+          "offset": 0,
+          "block": 0,
+          "block_offset": 0,
+          "stored_masked_crc": "0x64da3c02",
+          "expected_masked_crc": "0x66d3a0d5",
+          "expected_raw_crc": "0x5afee228"
+        }
+      }
+    },
+    {
+      "id": "WAL-C01B",
+      "schema_ref": "SCH-V01",
+      "mode": "tolerate-corrupt-tail",
+      "description": "Same interior corruption as WAL-C01 under tolerate-corrupt-tail: MUST still fail closed (exit 11)",
+      "wal_hex": "023cda640d0001010003000100000000000000009f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee00500043132333435",
+      "expected": {
+        "classification": "corrupt_interior",
+        "exit_code": 11,
+        "file_bytes": 140,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 0,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": {
+          "code": "E_FRAME_CRC_MISMATCH",
+          "offset": 0,
+          "block": 0,
+          "block_offset": 0,
+          "stored_masked_crc": "0x64da3c02",
+          "expected_masked_crc": "0x66d3a0d5",
+          "expected_raw_crc": "0x5afee228"
+        }
+      }
+    },
+    {
+      "id": "WAL-C02A",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "1-bit flip in final fragment payload byte 139 (0x35->0x34): strict mode fails closed as corrupt_tail",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee00500043132333434",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 140,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": null,
+        "fragments_read": 6,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "stop_reason": {
+          "code": "E_FRAME_CRC_MISMATCH",
+          "offset": 128,
+          "block": 4,
+          "block_offset": 0,
+          "stored_masked_crc": "0xe07e5bd0",
+          "expected_masked_crc": "0xde7f7f07",
+          "expected_raw_crc": "0x4a179dfe"
+        }
+      }
+    },
+    {
+      "id": "WAL-C02B",
+      "schema_ref": "SCH-V01",
+      "mode": "tolerate-corrupt-tail",
+      "description": "Same final-fragment bit flip under opt-in tolerate-corrupt-tail: recovers verified prefix R0..R2 (64 B)",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee00500043132333434",
+      "expected": {
+        "classification": "torn_tail",
+        "exit_code": 4,
+        "file_bytes": 140,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": 76,
+        "fragments_read": 6,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "stop_reason": {
+          "code": "TORN_TAIL_CRC_MISMATCH",
+          "offset": 128,
+          "block": 4,
+          "block_offset": 0,
+          "stored_masked_crc": "0xe07e5bd0",
+          "expected_masked_crc": "0xde7f7f07",
+          "expected_raw_crc": "0x4a179dfe"
+        }
+      }
+    },
+    {
+      "id": "WAL-C03",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Wrong-polynomial negative control: IEEE 802.3 CRC32 (0x68bc03e0) substituted for masked Castagnoli CRC32C (0x64da3c02)",
+      "wal_hex": "e003bc680d000101000300010000000000000001",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 20,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 0,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": {
+          "code": "E_FRAME_CRC_MISMATCH",
+          "offset": 0,
+          "block": 0,
+          "block_offset": 0,
+          "stored_masked_crc": "0x68bc03e0",
+          "expected_masked_crc": "0x64da3c02",
+          "expected_raw_crc": "0xa895612b"
+        }
+      }
+    },
+    {
+      "id": "WAL-C04",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Non-zero byte 0xFF at offset 62 inside interior Block 1 <7-byte zero trailer",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b20900010100020001000000620000ff004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee00500043132333435",
+      "expected": {
+        "classification": "corrupt_interior",
+        "exit_code": 11,
+        "file_bytes": 140,
+        "clean_prefix_bytes": 60,
+        "dropped_tail_bytes": null,
+        "fragments_read": 4,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 3,
+        "stop_reason": { "code": "E_FRAME_NONZERO_TRAILER", "offset": 62, "block": 1, "block_offset": 30 }
+      }
+    },
+    {
+      "id": "WAL-C05",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Interior zeroed Block 0 (32x0x00) followed by valid Blocks 1..4: forbidden mid-log hole",
+      "wal_hex": "0000000000000000000000000000000000000000000000000000000000000000490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee00500043132333435",
+      "expected": {
+        "classification": "corrupt_interior",
+        "exit_code": 11,
+        "file_bytes": 140,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 0,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_FRAME_ZERO_TYPE", "offset": 0, "block": 0, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C06",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Precedence check (block bounds before EOF truncation): length 26 > 25 max block payload in 20-byte file must NOT be misclassified as TORN_PAYLOAD_EOF",
+      "wal_hex": "443322111a000100000000000000000000000000",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 20,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 0,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_FRAME_LENGTH_EXCEEDS_BLOCK", "offset": 0, "block": 0, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C07",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Illegal fragment FSM transition (valid-CRC FIRST followed by valid-CRC FULL)",
+      "wal_hex": "9f20c1c40500020100020002a3948b6b0a000101000200020000006b31",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 29,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 1,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_FRAME_BAD_SEQUENCE", "offset": 12, "block": 0, "block_offset": 12 }
+      }
+    },
+    {
+      "id": "WAL-C08",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Unknown fragment type 0x05 (unsupported RocksDB recyclable fragment type) in single-block tail",
+      "wal_hex": "ddccbbaa04000501020304",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 11,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 0,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_FRAME_UNKNOWN_TYPE", "offset": 0, "block": 0, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C09",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Valid physical CRC32C, non-canonical bool byte 0x02 in Commit.durable",
+      "wal_hex": "0ffc9db70d000101000300070000000000000002",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 20,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 1,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_CODEC_INVALID_BOOL", "offset": 0, "block": 0, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C10",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Valid physical CRC32C, 1 unconsumed trailing byte 0xAA after Delete.key",
+      "wal_hex": "b1a81cb10b000101000200020000006b31aa",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 18,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 1,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_CODEC_TRAILING_BYTES", "offset": 0, "block": 0, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C11",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Valid physical CRC32C, invalid UTF-8 bytes 0xFF 0xFE in Delete.key",
+      "wal_hex": "c77203cc0a00010100020002000000fffe",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 17,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 1,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_CODEC_INVALID_UTF8", "offset": 0, "block": 0, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C12",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Valid physical CRC32C, schema_version=2 != expected 1",
+      "wal_hex": "9ede8cf50d000102000300010000000000000001",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 20,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 1,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_CODEC_VERSION_MISMATCH", "offset": 0, "block": 0, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C13",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Valid physical CRC32C, non-zero reserved flags byte 0x01",
+      "wal_hex": "5eb29fd70d000101000301010000000000000001",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 20,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 1,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_CODEC_RESERVED_FLAGS", "offset": 0, "block": 0, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C14",
+      "schema_inline": "schema tiny_cap;\nversion 1;\nblock_size 32;\nmax_record_bytes 32;\nmax_segment_bytes 65536;\nrecord Small @1 { data: bytes(max=24); }\n",
+      "mode": "strict",
+      "description": "Reassembled multi-block payload (25 + 10 = 35 B) exceeds max_record_bytes (32 B) before buffer append",
+      "wal_hex": "75b9c962190002010001001b0000004141414141414141414141414141414141c282a2f70a000441414141414141414141",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 49,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 1,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_FRAME_RECORD_TOO_LARGE", "offset": 32, "block": 1, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C15",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Interior logical schema violation (valid-CRC Commit with bool=0x02 followed by valid Delete('b')) fails closed as corrupt_interior",
+      "wal_hex": "0ffc9db70d0001010003000700000000000000023efe586805000201000200016c36a3f804000400000062",
+      "expected": {
+        "classification": "corrupt_interior",
+        "exit_code": 11,
+        "file_bytes": 43,
+        "clean_prefix_bytes": 0,
+        "dropped_tail_bytes": null,
+        "fragments_read": 1,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 0,
+        "stop_reason": { "code": "E_CODEC_INVALID_BOOL", "offset": 0, "block": 0, "block_offset": 0 }
+      }
+    },
+    {
+      "id": "WAL-C16A",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Legacy header length-to-EOF corruption under strict mode: WAL-V02 || R4 (155 B) with byte 132 set 0x05->0x14 (len 20, 128+7+20=155==EOF) fails closed as corrupt_tail (exit 10, --truncate-out suppressed)",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee01400043132333435aea5a2680800010100020000000000",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 155,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": null,
+        "fragments_read": 6,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "stop_reason": {
+          "code": "E_FRAME_CRC_MISMATCH",
+          "offset": 128,
+          "block": 4,
+          "block_offset": 0,
+          "stored_masked_crc": "0xe07e5bd0",
+          "expected_masked_crc": "0xa22fe2bf",
+          "expected_raw_crc": "0x7bf3ffd6"
+        }
+      }
+    },
+    {
+      "id": "WAL-C16B",
+      "schema_ref": "SCH-V01",
+      "mode": "tolerate-corrupt-tail",
+      "description": "Legacy header length-to-EOF corruption under tolerate-corrupt-tail: same 155 B as WAL-C16A; untrusted next_off==155 makes is_interior=false -> torn_tail (TORN_TAIL_CRC_MISMATCH @ 128), rewinding to 64 B and dropping intact R4",
+      "wal_hex": "023cda640d0001010003000100000000000000019f20c1c40500020100020002490753410500040000006b319753e2b2090001010002000100000062000000004c1d6be11900020100010005000000616c70686126000000303132333435363768de3a5a19000338396162636465663031323334353637383961626364656630d05b7ee01400043132333435aea5a2680800010100020000000000",
+      "expected": {
+        "classification": "torn_tail",
+        "exit_code": 4,
+        "file_bytes": 155,
+        "clean_prefix_bytes": 64,
+        "dropped_tail_bytes": 91,
+        "fragments_read": 6,
+        "trailer_zero_bytes": 4,
+        "records_recovered": 3,
+        "stop_reason": {
+          "code": "TORN_TAIL_CRC_MISMATCH",
+          "offset": 128,
+          "block": 4,
+          "block_offset": 0,
+          "stored_masked_crc": "0xe07e5bd0",
+          "expected_masked_crc": "0xa22fe2bf",
+          "expected_raw_crc": "0x7bf3ffd6"
+        }
+      }
+    },
+    {
+      "id": "WAL-C17",
+      "schema_ref": "SCH-V01",
+      "mode": "strict",
+      "description": "Multi-fragment logical codec error offset reporting: clean R0 (0..20) + valid-CRC FIRST(5 B at 20..32) + LAST(8 B at 32..47) with bool=0x02 reports record_start_offset=20 (NOT LAST offset 32) and fragments_read=3",
+      "wal_hex": "023cda640d0001010003000100000000000000017eff7dd10500020100030007fbf251570800040000000000000002",
+      "expected": {
+        "classification": "corrupt_tail",
+        "exit_code": 10,
+        "file_bytes": 47,
+        "clean_prefix_bytes": 20,
+        "dropped_tail_bytes": null,
+        "fragments_read": 3,
+        "trailer_zero_bytes": 0,
+        "records_recovered": 1,
+        "stop_reason": { "code": "E_CODEC_INVALID_BOOL", "offset": 20, "block": 0, "block_offset": 20 }
+      }
+    }
+  ]
+}

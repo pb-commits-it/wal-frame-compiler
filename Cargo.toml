@@ -1,0 +1,24 @@
+[package]
+name = "wal-frame-compiler"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+description = "Offline CRC32C-framed binary WAL schema compiler, encoder, recovery engine, and inspector"
+license = "MIT"
+
+[lib]
+name = "wal_frame_compiler"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wal-frame-compiler"
+path = "src/main.rs"
+
+[features]
+default = []
+mutants = []
+
+[dependencies]
+
+[dev-dependencies]

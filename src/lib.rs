@@ -1,0 +1,12 @@
+#![forbid(unsafe_code)]
+
+pub mod codec;
+pub mod codegen;
+pub mod crc32c;
+pub mod error;
+pub mod framing;
+pub mod json_io;
+#[cfg(feature = "mutants")]
+pub mod mutant;
+pub mod recovery;
+pub mod schema;
