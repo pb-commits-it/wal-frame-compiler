@@ -2,7 +2,7 @@
 name = "wal-frame-compiler"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 publish = false
 description = "Offline CRC32C-framed binary WAL schema compiler, encoder, recovery engine, and inspector"
 license = "MIT"

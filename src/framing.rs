@@ -439,7 +439,7 @@ where
 
         let payload_start = offset + HEADER_SIZE;
         let next_off = payload_start.checked_add(length);
-        if next_off.map_or(true, |end| end > file_len) {
+        if next_off.is_none_or(|end| end > file_len) {
             on_entry(FrameInspection::TruncatedPayload {
                 offset,
                 block,

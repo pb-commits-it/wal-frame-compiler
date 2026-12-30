@@ -150,7 +150,7 @@ struct NdjsonParser<'a> {
     pos: usize,
 }
 
-impl<'a> NdjsonParser<'a> {
+impl NdjsonParser<'_> {
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() {
             match self.bytes[self.pos] {

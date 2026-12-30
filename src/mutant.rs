@@ -21,6 +21,7 @@ pub enum Mutant {
     SkipRustKeywordCheck,
     SkipDecodedFieldCap,
     SkipEncodeSegmentCapAndStream,
+    SkipStreamingCorruptionError,
 }
 
 impl Mutant {
@@ -40,6 +41,7 @@ impl Mutant {
             "skip-rust-keyword-check" => Some(Self::SkipRustKeywordCheck),
             "skip-decoded-field-cap" => Some(Self::SkipDecodedFieldCap),
             "skip-encode-segment-cap-and-stream" => Some(Self::SkipEncodeSegmentCapAndStream),
+            "skip-streaming-corruption-error" => Some(Self::SkipStreamingCorruptionError),
             _ => None,
         }
     }
@@ -60,6 +62,7 @@ impl Mutant {
             Self::SkipRustKeywordCheck => "skip-rust-keyword-check",
             Self::SkipDecodedFieldCap => "skip-decoded-field-cap",
             Self::SkipEncodeSegmentCapAndStream => "skip-encode-segment-cap-and-stream",
+            Self::SkipStreamingCorruptionError => "skip-streaming-corruption-error",
         }
     }
 }

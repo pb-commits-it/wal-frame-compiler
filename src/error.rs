@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::recovery::StopReason;
+use crate::recovery::{RecoveryClassification, StopReason};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
@@ -218,6 +218,7 @@ impl fmt::Display for ErrorCode {
 pub struct WalError {
     pub code: ErrorCode,
     pub detail: String,
+    pub classification: Option<RecoveryClassification>,
     pub stop_reason: Option<Box<StopReason>>,
     pub records_recovered: Option<usize>,
     pub clean_prefix_bytes: Option<usize>,
@@ -228,9 +229,26 @@ impl WalError {
         Self {
             code,
             detail: detail.into(),
+            classification: None,
             stop_reason: None,
             records_recovered: None,
             clean_prefix_bytes: None,
+        }
+    }
+
+    pub fn corruption(
+        classification: RecoveryClassification,
+        stop_reason: StopReason,
+        records_recovered: usize,
+        clean_prefix_bytes: usize,
+    ) -> Self {
+        Self {
+            code: stop_reason.code,
+            detail: stop_reason.detail.clone(),
+            classification: Some(classification),
+            stop_reason: Some(Box::new(stop_reason)),
+            records_recovered: Some(records_recovered),
+            clean_prefix_bytes: Some(clean_prefix_bytes),
         }
     }
 
@@ -256,6 +274,7 @@ impl WalError {
         Self {
             code,
             detail,
+            classification: None,
             stop_reason: Some(Box::new(stop_reason)),
             records_recovered: Some(records_recovered),
             clean_prefix_bytes: Some(clean_prefix_bytes),

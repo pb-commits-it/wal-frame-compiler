@@ -48,7 +48,7 @@ fn oracle_encode_segment(block_size: usize, logical_records: &[Vec<u8>]) -> Vec<
         // Lazy end-of-stream padding: emit <7 zero trailer ONLY before a subsequent fragment
         let leftover = block_size - pos_in_block;
         if leftover < 7 {
-            out.extend(std::iter::repeat(0u8).take(leftover));
+            out.extend(std::iter::repeat_n(0u8, leftover));
             block_index += 1;
             pos_in_block = 0;
         }
@@ -147,7 +147,7 @@ fn oracle_decode_check(
     }
     if total_fields
         .checked_add(rdef.fields.len())
-        .map_or(true, |n| n > MAX_DECODED_FIELDS_PER_SEGMENT)
+        .is_none_or(|n| n > MAX_DECODED_FIELDS_PER_SEGMENT)
     {
         return Err("E_IO_TOO_MANY_FIELDS");
     }

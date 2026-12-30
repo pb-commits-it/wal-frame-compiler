@@ -232,7 +232,7 @@ pub(crate) fn decode_logical_record_with_field_cap(
     if check_field_cap
         && total_decoded_fields
             .checked_add(rdef.fields.len())
-            .map_or(true, |n| n > max_decoded_fields)
+            .is_none_or(|n| n > max_decoded_fields)
     {
         return Err(WalError::new(
             ErrorCode::EIoTooManyFields,

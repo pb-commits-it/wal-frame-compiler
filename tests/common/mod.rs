@@ -459,7 +459,7 @@ struct JsonParser<'a> {
     pos: usize,
 }
 
-impl<'a> JsonParser<'a> {
+impl JsonParser<'_> {
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() {
             match self.bytes[self.pos] {

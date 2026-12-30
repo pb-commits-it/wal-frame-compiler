@@ -581,3 +581,67 @@ fn missing_encode_segment_cap_and_non_atomic_stdout_goes_red() {
         "SkipEncodeSegmentCapAndStream mutant must leak line 1 bytes on --out - before failing line 2"
     );
 }
+
+#[test]
+fn missing_streaming_corruption_error_mutant_goes_red() {
+    use std::io::Cursor;
+    use wal_frame_compiler::recovery::{RecoveryClassification, RecoveryMode};
+    use wal_frame_compiler::schema::parse_and_validate_schema;
+    use wal_frame_compiler::streaming::{StreamingLimits, WalRecordStream};
+
+    let schema = parse_and_validate_schema(&fixture_schema("SCH-V01")).expect("SCH-V01");
+    let limits = StreamingLimits::for_schema(&schema);
+
+    for (id, expected_cls) in [
+        ("WAL-C01", RecoveryClassification::CorruptInterior),
+        ("WAL-C02A", RecoveryClassification::CorruptTail),
+    ] {
+        let wal = fixture_wal(id);
+
+        // Production path: fails closed with terminal Err and poisons stream
+        let mut green_stream =
+            WalRecordStream::new(Cursor::new(&wal), &schema, RecoveryMode::Strict, limits)
+                .expect("green stream");
+        let mut green_err = None;
+        loop {
+            match green_stream.next_borrowed_record() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => {
+                    green_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let err = green_err.unwrap_or_else(|| panic!("{id} must return terminal Err"));
+        assert_eq!(err.classification, Some(expected_cls));
+        assert!(green_stream.is_poisoned());
+
+        // Mutant path: SkipStreamingCorruptionError silently returns Ok(None) without poisoning
+        let (mut_err, mut_poisoned) = with_mutant(Mutant::SkipStreamingCorruptionError, || {
+            let mut red_stream =
+                WalRecordStream::new(Cursor::new(&wal), &schema, RecoveryMode::Strict, limits)
+                    .expect("red stream");
+            let mut err_opt = None;
+            loop {
+                match red_stream.next_borrowed_record() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => {
+                        err_opt = Some(e);
+                        break;
+                    }
+                }
+            }
+            (err_opt, red_stream.is_poisoned())
+        });
+        assert!(
+            mut_err.is_none(),
+            "SkipStreamingCorruptionError mutant must suppress terminal Err on {id}"
+        );
+        assert!(
+            !mut_poisoned,
+            "SkipStreamingCorruptionError mutant must fail to poison stream on {id}"
+        );
+    }
+}

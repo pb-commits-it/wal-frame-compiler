@@ -381,7 +381,7 @@ pub fn recover_segment(
 
         #[cfg(feature = "mutants")]
         if crate::mutant::is_active(crate::mutant::Mutant::InvertEofBeforeBlockBounds)
-            && next_off_opt.map_or(true, |n| n > file_len)
+            && next_off_opt.is_none_or(|n| n > file_len)
         {
             // Inverted EOF-before-block-bounds mutant
             return Ok(RecoveryReport {
@@ -568,7 +568,7 @@ pub fn recover_segment(
 
         // Step 10: reassembly record byte cap BEFORE extending buffer
         let new_reasm_len = reassembly.len().checked_add(length);
-        if new_reasm_len.map_or(true, |n| n > schema.max_record_bytes) {
+        if new_reasm_len.is_none_or(|n| n > schema.max_record_bytes) {
             let is_interior = next_off < file_len && any_nonzero(&wal[next_off..file_len]);
             let (classification, mut dropped) = corrupt_classification(is_interior);
             if classification == RecoveryClassification::TornTail {
