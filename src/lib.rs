@@ -3,6 +3,7 @@
 pub mod codec;
 pub mod codegen;
 pub mod crc32c;
+pub mod diagnostics;
 pub mod error;
 pub mod fault_inject;
 pub mod framing;

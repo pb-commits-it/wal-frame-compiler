@@ -11,13 +11,20 @@ use std::os::unix::fs::MetadataExt;
 
 use wal_frame_compiler::codec::encode_logical_record;
 use wal_frame_compiler::codegen::emit_rust_codec;
+use wal_frame_compiler::diagnostics::{
+    analyze_repair_dry_run, diff_segments, write_compaction_report_json, write_diff_report_json,
+    write_diff_report_sarif, write_error_sarif, write_inspect_sarif, write_recovery_sarif,
+    write_repair_plan_json, write_repair_plan_sarif, write_segment_set_json,
+    write_segment_set_sarif, RepairPlan,
+};
 use wal_frame_compiler::error::{ErrorCode, WalError};
 use wal_frame_compiler::framing::{
     inspect_segment_stream, is_valid_block_size, FrameInspection, WalEncoder, MAX_SEGMENT_HARD_CAP,
 };
 use wal_frame_compiler::json_io::{
-    parse_ndjson_record_line, read_bounded_line_str, write_error_json, write_inspect_entry_json,
-    write_recovery_ndjson, write_recovery_report_json, write_validate_schema_json,
+    parse_ndjson_record_line, read_bounded_line_str, write_error_json, write_fields_object_json,
+    write_inspect_entry_json, write_json_str, write_recovery_ndjson, write_recovery_report_json,
+    write_validate_schema_json,
 };
 use wal_frame_compiler::recovery::{
     recover_segment, RecoveryClassification, RecoveryMode, MAX_DECODED_FIELDS_PER_SEGMENT,
@@ -26,6 +33,8 @@ use wal_frame_compiler::recovery::{
 use wal_frame_compiler::schema::{
     canonical_schema_text, parse_and_validate_schema_bytes, Schema, MAX_SCHEMA_BYTES,
 };
+use wal_frame_compiler::segment_set::{CompactionMode, SegmentSet, DEFAULT_INDEX_STRIDE};
+use wal_frame_compiler::streaming::StreamingLimits;
 
 const STREAM_BUF_BYTES: usize = 65_536;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -39,8 +48,24 @@ USAGE:
   wal-frame-compiler encode          --schema <PATH|-> --input <PATH|-> --out <PATH|->
   wal-frame-compiler recover         --schema <PATH|-> --input <PATH|->
                                      [--mode strict|tolerate-corrupt-tail]
-                                     [--truncate-out <PATH>] [--format ndjson|json|text]
-  wal-frame-compiler inspect         --input <PATH|-> --block-size <N> [--format text|json]
+                                     [--truncate-out <PATH>] [--format ndjson|json|text|sarif]
+  wal-frame-compiler inspect         --input <PATH|-> --block-size <N>
+                                     [--format text|json|sarif]
+  wal-frame-compiler repair-dry-run  --schema <PATH|-> --input <PATH|->
+                                     [--mode strict|tolerate-corrupt-tail]
+                                     [--format text|json|sarif]
+  wal-frame-compiler diff            --schema <PATH|-> --left <PATH|-> --right <PATH|->
+                                     [--mode strict|tolerate-corrupt-tail] [--logical-only]
+                                     [--format text|json|sarif]
+  wal-frame-compiler segments inspect --schema <PATH|-> --dir <DIR>
+                                     [--mode strict|tolerate-corrupt-tail]
+                                     [--format text|json|sarif]
+  wal-frame-compiler segments seek   --schema <PATH|-> --dir <DIR> --lsn <U64>
+                                     [--limit <N>] [--format ndjson|json|text]
+  wal-frame-compiler segments compact --schema <PATH|-> --dir <DIR> --before-lsn <U64>
+                                     [--mode full-segments|rewrite-boundary]
+                                     [--dry-run|--apply] [--break-stale-lock]
+                                     [--format text|json]
 
 INTEGRITY & RECOVERY NOTES:
   - Castagnoli CRC-32C (RocksDB masked) with physical and logical recovery checks detects
@@ -52,6 +77,9 @@ INTEGRITY & RECOVERY NOTES:
     (the final block, or any block followed only by zero bytes, e.g., preallocated zero
     blocks).
   - Interior corruption fails closed (exit 11) in every mode.
+  - repair-dry-run is strictly read-only and refuses repair on corrupt_tail (exit 10)
+    and corrupt_interior (exit 11) in both strict and tolerate-corrupt-tail modes.
+  - segments compact defaults to dry-run; pass --apply to mutate the WAL set.
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +87,7 @@ enum OutputFormat {
     Text,
     Json,
     Ndjson,
+    Sarif,
 }
 
 fn validate_path_str(p: &str) -> Result<(), WalError> {
@@ -420,7 +449,7 @@ fn cmd_validate_schema(args: &[String]) -> ExitCode {
     let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
     let res = match format {
         OutputFormat::Json => write_validate_schema_json(&mut out, &schema),
-        OutputFormat::Text | OutputFormat::Ndjson => {
+        OutputFormat::Text | OutputFormat::Ndjson | OutputFormat::Sarif => {
             let canon = canonical_schema_text(&schema);
             writeln!(
                 out,
@@ -713,22 +742,25 @@ fn cmd_recover(args: &[String]) -> ExitCode {
                 Ok(v) => truncate_out = Some(v),
                 Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, true),
             },
-            "--format" => match next_arg_val(args, &mut i, "--format") {
-                Ok(v) if v == "json" => format = OutputFormat::Json,
-                Ok(v) if v == "ndjson" => format = OutputFormat::Ndjson,
-                Ok(v) if v == "text" => format = OutputFormat::Text,
-                Ok(v) => {
-                    return emit_cli_error(
+            "--format" => {
+                match next_arg_val(args, &mut i, "--format") {
+                    Ok(v) if v == "json" => format = OutputFormat::Json,
+                    Ok(v) if v == "ndjson" => format = OutputFormat::Ndjson,
+                    Ok(v) if v == "text" => format = OutputFormat::Text,
+                    Ok(v) if v == "sarif" => format = OutputFormat::Sarif,
+                    Ok(v) => {
+                        return emit_cli_error(
                         &WalError::new(
                             ErrorCode::ECliInvalidArg,
-                            format!("invalid --format '{v}' (expected json, ndjson, or text)"),
+                            format!("invalid --format '{v}' (expected json, ndjson, text, or sarif)"),
                         ),
                         false,
                         true,
                     );
+                    }
+                    Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, true),
                 }
-                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, true),
-            },
+            }
             other => {
                 return emit_cli_error(
                     &WalError::new(ErrorCode::ECliUsage, format!("unknown argument '{other}'")),
@@ -787,12 +819,28 @@ fn cmd_recover(args: &[String]) -> ExitCode {
 
     let wal = match read_input_bytes(&ip, schema.max_segment_bytes, ErrorCode::EIoSegmentTooLarge) {
         Ok(b) => b,
-        Err(e) => return emit_cli_error(&e, is_json, true),
+        Err(e) => {
+            if format == OutputFormat::Sarif {
+                let stdout = io::stdout();
+                let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
+                let _ = write_error_sarif(&mut out, &e, &ip);
+                let _ = out.flush();
+            }
+            return emit_cli_error(&e, is_json, true);
+        }
     };
 
     let report = match recover_segment(&schema, &wal, mode) {
         Ok(r) => r,
-        Err(e) => return emit_cli_error(&e, is_json, true),
+        Err(e) => {
+            if format == OutputFormat::Sarif {
+                let stdout = io::stdout();
+                let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
+                let _ = write_error_sarif(&mut out, &e, &ip);
+                let _ = out.flush();
+            }
+            return emit_cli_error(&e, is_json, true);
+        }
     };
 
     // Write --truncate-out ONLY on Clean or TornTail (never on CorruptTail/CorruptInterior/exit 2)
@@ -811,6 +859,7 @@ fn cmd_recover(args: &[String]) -> ExitCode {
     let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
     let write_res = match format {
         OutputFormat::Json => write_recovery_report_json(&mut out, &report),
+        OutputFormat::Sarif => write_recovery_sarif(&mut out, &report, &ip),
         OutputFormat::Ndjson => {
             if matches!(
                 report.classification,
@@ -888,11 +937,12 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             "--format" => match next_arg_val(args, &mut i, "--format") {
                 Ok(v) if v == "json" => format = OutputFormat::Json,
                 Ok(v) if v == "text" => format = OutputFormat::Text,
+                Ok(v) if v == "sarif" => format = OutputFormat::Sarif,
                 Ok(v) => {
                     return emit_cli_error(
                         &WalError::new(
                             ErrorCode::ECliInvalidArg,
-                            format!("invalid --format '{v}' (expected json or text)"),
+                            format!("invalid --format '{v}' (expected json, text, or sarif)"),
                         ),
                         false,
                         false,
@@ -922,6 +972,28 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         );
     };
 
+    if format == OutputFormat::Sarif {
+        let stdout = io::stdout();
+        let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
+        let res = if ip == "-" {
+            let stdin = io::stdin();
+            write_inspect_sarif(&mut out, stdin.lock(), bs, MAX_SEGMENT_HARD_CAP, &ip)
+        } else {
+            match open_input_regular_file(&ip) {
+                Ok(file) => write_inspect_sarif(&mut out, file, bs, MAX_SEGMENT_HARD_CAP, &ip),
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(e) = res.and_then(|()| {
+            out.flush().map_err(|e| {
+                WalError::new(ErrorCode::EIoWrite, format!("stdout flush failed: {e}"))
+            })
+        }) {
+            return emit_cli_error(&e, false, false);
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let wal = match read_input_bytes(&ip, MAX_SEGMENT_HARD_CAP, ErrorCode::EIoSegmentTooLarge) {
         Ok(b) => b,
         Err(e) => return emit_cli_error(&e, false, false),
@@ -931,6 +1003,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
     let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
 
     let stream_res: Result<(), WalError> = match format {
+        OutputFormat::Sarif => unreachable!("handled above"),
         OutputFormat::Json => {
             if let Err(e) = write!(
                 out,
@@ -1035,6 +1108,901 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_repair_dry_run(args: &[String]) -> ExitCode {
+    let mut schema_path: Option<String> = None;
+    let mut input_path: Option<String> = None;
+    let mut mode = RecoveryMode::Strict;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--schema" => match next_arg_val(args, &mut i, "--schema") {
+                Ok(v) => schema_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, true),
+            },
+            "--input" => match next_arg_val(args, &mut i, "--input") {
+                Ok(v) => input_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, true),
+            },
+            "--mode" => match next_arg_val(args, &mut i, "--mode") {
+                Ok(v) if v == "strict" => mode = RecoveryMode::Strict,
+                Ok(v) if v == "tolerate-corrupt-tail" => mode = RecoveryMode::TolerateCorruptTail,
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!(
+                                "invalid --mode '{v}' (expected strict or tolerate-corrupt-tail)"
+                            ),
+                        ),
+                        format == OutputFormat::Json,
+                        true,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, true),
+            },
+            "--format" => match next_arg_val(args, &mut i, "--format") {
+                Ok(v) if v == "text" => format = OutputFormat::Text,
+                Ok(v) if v == "json" => format = OutputFormat::Json,
+                Ok(v) if v == "sarif" => format = OutputFormat::Sarif,
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!("invalid --format '{v}' (expected text, json, or sarif)"),
+                        ),
+                        false,
+                        true,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, true),
+            },
+            other => {
+                return emit_cli_error(
+                    &WalError::new(ErrorCode::ECliUsage, format!("unknown argument '{other}'")),
+                    format == OutputFormat::Json,
+                    true,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let is_json = format == OutputFormat::Json;
+    let (Some(sp), Some(ip)) = (schema_path, input_path) else {
+        return emit_cli_error(
+            &WalError::new(
+                ErrorCode::ECliUsage,
+                "repair-dry-run requires --schema <PATH|-> --input <PATH|->",
+            ),
+            is_json,
+            true,
+        );
+    };
+
+    if sp == "-" && ip == "-" {
+        return emit_cli_error(
+            &WalError::new(
+                ErrorCode::ECliDuplicateStdin,
+                "only one of --schema or --input may read from stdin ('-')",
+            ),
+            is_json,
+            true,
+        );
+    }
+
+    let schema = match load_schema(&sp) {
+        Ok(s) => s,
+        Err(e) => return emit_cli_error(&e, is_json, true),
+    };
+
+    let plan = match read_input_bytes(&ip, schema.max_segment_bytes, ErrorCode::EIoSegmentTooLarge)
+    {
+        Ok(wal) => analyze_repair_dry_run(&schema, &wal, mode),
+        Err(err) if err.code == ErrorCode::EIoSegmentTooLarge => {
+            RepairPlan::refused_for_error(mode, schema.max_segment_bytes.saturating_add(1), &err)
+        }
+        Err(err) => return emit_cli_error(&err, is_json, true),
+    };
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
+    let write_res = match format {
+        OutputFormat::Json => write_repair_plan_json(&mut out, &plan),
+        OutputFormat::Sarif => write_repair_plan_sarif(&mut out, &plan, &ip),
+        OutputFormat::Text | OutputFormat::Ndjson => writeln!(
+            out,
+            "action={} exit_code={} classification={} mode={} original_bytes={} clean_prefix_bytes={} dropped_bytes={} records_preserved={} post_repair_verified={}",
+            plan.action.as_str(),
+            plan.exit_code,
+            plan.classification
+                .map_or("none", RecoveryClassification::as_str),
+            plan.mode.as_str(),
+            plan.original_bytes,
+            plan.clean_prefix_bytes,
+            plan.dropped_bytes,
+            plan.records_preserved,
+            plan.post_repair_verified
+        )
+        .map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout write failed: {e}"))),
+    };
+    if let Err(e) = write_res.and_then(|()| {
+        out.flush()
+            .map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout flush failed: {e}")))
+    }) {
+        return emit_cli_error(&e, false, true);
+    }
+
+    if let Some(ref sr) = plan.stop_reason {
+        let mut stderr = io::stderr().lock();
+        let detail = sanitize_stderr_text(&sr.detail, MAX_STDERR_DETAIL_BYTES);
+        let _ = writeln!(
+            stderr,
+            "[{}] {} (offset={}, block={}, block_offset={})",
+            sr.code, detail, sr.offset, sr.block, sr.block_offset
+        );
+    } else if let Some(code) = plan.error_code {
+        let mut stderr = io::stderr().lock();
+        let detail = sanitize_stderr_text(&plan.detail, MAX_STDERR_DETAIL_BYTES);
+        let _ = writeln!(stderr, "[{code}] {detail}");
+    }
+
+    ExitCode::from(plan.exit_code)
+}
+
+fn cmd_diff(args: &[String]) -> ExitCode {
+    let mut schema_path: Option<String> = None;
+    let mut left_path: Option<String> = None;
+    let mut right_path: Option<String> = None;
+    let mut mode = RecoveryMode::Strict;
+    let mut logical_only = false;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--schema" => match next_arg_val(args, &mut i, "--schema") {
+                Ok(v) => schema_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--left" => match next_arg_val(args, &mut i, "--left") {
+                Ok(v) => left_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--right" => match next_arg_val(args, &mut i, "--right") {
+                Ok(v) => right_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--mode" => match next_arg_val(args, &mut i, "--mode") {
+                Ok(v) if v == "strict" => mode = RecoveryMode::Strict,
+                Ok(v) if v == "tolerate-corrupt-tail" => mode = RecoveryMode::TolerateCorruptTail,
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!(
+                                "invalid --mode '{v}' (expected strict or tolerate-corrupt-tail)"
+                            ),
+                        ),
+                        format == OutputFormat::Json,
+                        false,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--logical-only" => logical_only = true,
+            "--format" => match next_arg_val(args, &mut i, "--format") {
+                Ok(v) if v == "text" => format = OutputFormat::Text,
+                Ok(v) if v == "json" => format = OutputFormat::Json,
+                Ok(v) if v == "sarif" => format = OutputFormat::Sarif,
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!("invalid --format '{v}' (expected text, json, or sarif)"),
+                        ),
+                        false,
+                        false,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            other => {
+                return emit_cli_error(
+                    &WalError::new(ErrorCode::ECliUsage, format!("unknown argument '{other}'")),
+                    format == OutputFormat::Json,
+                    false,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let is_json = format == OutputFormat::Json;
+    let (Some(sp), Some(lp), Some(rp)) = (schema_path, left_path, right_path) else {
+        return emit_cli_error(
+            &WalError::new(
+                ErrorCode::ECliUsage,
+                "diff requires --schema <PATH|-> --left <PATH|-> --right <PATH|->",
+            ),
+            is_json,
+            false,
+        );
+    };
+
+    let stdin_count = usize::from(sp == "-") + usize::from(lp == "-") + usize::from(rp == "-");
+    if stdin_count > 1 {
+        return emit_cli_error(
+            &WalError::new(
+                ErrorCode::ECliDuplicateStdin,
+                "at most one of --schema, --left, or --right may read from stdin ('-')",
+            ),
+            is_json,
+            false,
+        );
+    }
+
+    let schema = match load_schema(&sp) {
+        Ok(s) => s,
+        Err(e) => return emit_cli_error(&e, is_json, false),
+    };
+
+    let diff_res = match (lp.as_str(), rp.as_str()) {
+        ("-", right_file) => match open_input_regular_file(right_file) {
+            Ok(rf) => {
+                let stdin = io::stdin();
+                diff_segments(&schema, stdin.lock(), rf, mode, logical_only)
+            }
+            Err(e) => Err(e),
+        },
+        (left_file, "-") => match open_input_regular_file(left_file) {
+            Ok(lf) => {
+                let stdin = io::stdin();
+                diff_segments(&schema, lf, stdin.lock(), mode, logical_only)
+            }
+            Err(e) => Err(e),
+        },
+        (left_file, right_file) => {
+            match (
+                open_input_regular_file(left_file),
+                open_input_regular_file(right_file),
+            ) {
+                (Ok(lf), Ok(rf)) => diff_segments(&schema, lf, rf, mode, logical_only),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+    };
+
+    let report = match diff_res {
+        Ok(r) => r,
+        Err(e) => return emit_cli_error(&e, is_json, true),
+    };
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
+    let write_res = match format {
+        OutputFormat::Json => write_diff_report_json(&mut out, &report),
+        OutputFormat::Sarif => write_diff_report_sarif(&mut out, &report, &lp, &rp),
+        OutputFormat::Text | OutputFormat::Ndjson => {
+            let mut r = writeln!(
+                out,
+                "equal={} logical_only={} mode={} records_compared={} total_differences={} left={} right={}",
+                report.equal,
+                report.logical_only,
+                report.mode.as_str(),
+                report.records_compared,
+                report.total_differences,
+                report.left_summary.classification.as_str(),
+                report.right_summary.classification.as_str()
+            );
+            for d in &report.differences {
+                if r.is_ok() {
+                    r = writeln!(out, "  [{}] {}", d.kind.as_str(), d.detail);
+                }
+            }
+            r.map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout write failed: {e}")))
+        }
+    };
+    if let Err(e) = write_res.and_then(|()| {
+        out.flush()
+            .map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout flush failed: {e}")))
+    }) {
+        return emit_cli_error(&e, false, false);
+    }
+
+    if report.equal {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn cmd_segments(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        return emit_cli_error(
+            &WalError::new(
+                ErrorCode::ECliUsage,
+                "segments requires a subcommand (inspect, seek, or compact)",
+            ),
+            false,
+            false,
+        );
+    }
+    match args[0].as_str() {
+        "inspect" => cmd_segments_inspect(&args[1..]),
+        "seek" => cmd_segments_seek(&args[1..]),
+        "compact" => cmd_segments_compact(&args[1..]),
+        other => emit_cli_error(
+            &WalError::new(
+                ErrorCode::ECliUsage,
+                format!(
+                    "unknown segments subcommand '{other}' (expected inspect, seek, or compact)"
+                ),
+            ),
+            false,
+            false,
+        ),
+    }
+}
+
+fn cmd_segments_inspect(args: &[String]) -> ExitCode {
+    let mut schema_path: Option<String> = None;
+    let mut dir_path: Option<String> = None;
+    let mut mode = RecoveryMode::Strict;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--schema" => match next_arg_val(args, &mut i, "--schema") {
+                Ok(v) => schema_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--dir" => match next_arg_val(args, &mut i, "--dir") {
+                Ok(v) => dir_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--mode" => match next_arg_val(args, &mut i, "--mode") {
+                Ok(v) if v == "strict" => mode = RecoveryMode::Strict,
+                Ok(v) if v == "tolerate-corrupt-tail" => mode = RecoveryMode::TolerateCorruptTail,
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!(
+                                "invalid --mode '{v}' (expected strict or tolerate-corrupt-tail)"
+                            ),
+                        ),
+                        format == OutputFormat::Json,
+                        false,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--format" => match next_arg_val(args, &mut i, "--format") {
+                Ok(v) if v == "text" => format = OutputFormat::Text,
+                Ok(v) if v == "json" => format = OutputFormat::Json,
+                Ok(v) if v == "sarif" => format = OutputFormat::Sarif,
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!("invalid --format '{v}' (expected text, json, or sarif)"),
+                        ),
+                        false,
+                        false,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            other => {
+                return emit_cli_error(
+                    &WalError::new(ErrorCode::ECliUsage, format!("unknown argument '{other}'")),
+                    format == OutputFormat::Json,
+                    false,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let is_json = format == OutputFormat::Json;
+    let (Some(sp), Some(dp)) = (schema_path, dir_path) else {
+        return emit_cli_error(
+            &WalError::new(
+                ErrorCode::ECliUsage,
+                "segments inspect requires --schema <PATH|-> --dir <DIR>",
+            ),
+            is_json,
+            false,
+        );
+    };
+    if let Err(e) = validate_path_str(&dp) {
+        return emit_cli_error(&e, is_json, false);
+    }
+
+    let schema = match load_schema(&sp) {
+        Ok(s) => s,
+        Err(e) => return emit_cli_error(&e, is_json, false),
+    };
+
+    let limits = StreamingLimits::for_schema(&schema);
+    let insp = match SegmentSet::inspect_dir(Path::new(&dp), &schema, mode, limits) {
+        Ok(v) => v,
+        Err(e) => return emit_cli_error(&e, is_json, false),
+    };
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
+    let write_res = match format {
+        OutputFormat::Json => write_segment_set_json(&mut out, &insp),
+        OutputFormat::Sarif => write_segment_set_sarif(&mut out, &insp),
+        OutputFormat::Text | OutputFormat::Ndjson => {
+            let mut r = writeln!(
+                out,
+                "manifest_valid={} set_id={:?} epoch={:?} next_lsn={:?} segments={} findings={} orphans={} quarantined={}",
+                insp.manifest_valid,
+                insp.set_id,
+                insp.epoch,
+                insp.next_lsn,
+                insp.segments.len(),
+                insp.findings.len(),
+                insp.orphan_files.len(),
+                insp.quarantined_files.len()
+            );
+            for f in &insp.findings {
+                if r.is_ok() {
+                    r = writeln!(out, "  [{}] {}", f.code.as_str(), f.detail);
+                }
+            }
+            r.map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout write failed: {e}")))
+        }
+    };
+    if let Err(e) = write_res.and_then(|()| {
+        out.flush()
+            .map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout flush failed: {e}")))
+    }) {
+        return emit_cli_error(&e, false, false);
+    }
+
+    if insp.manifest_valid && insp.findings.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        let code = insp
+            .findings
+            .first()
+            .map_or(ErrorCode::ESegManifestCorrupt, |f| f.code);
+        ExitCode::from(code.exit_code())
+    }
+}
+
+fn cmd_segments_seek(args: &[String]) -> ExitCode {
+    let mut schema_path: Option<String> = None;
+    let mut dir_path: Option<String> = None;
+    let mut lsn_opt: Option<u64> = None;
+    let mut limit_opt: Option<usize> = None;
+    let mut format = OutputFormat::Ndjson;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--schema" => match next_arg_val(args, &mut i, "--schema") {
+                Ok(v) => schema_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--dir" => match next_arg_val(args, &mut i, "--dir") {
+                Ok(v) => dir_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--lsn" => match next_arg_val(args, &mut i, "--lsn") {
+                Ok(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+                    match v.parse::<u64>() {
+                        Ok(n) if n >= 1 => lsn_opt = Some(n),
+                        _ => {
+                            return emit_cli_error(
+                                &WalError::new(
+                                    ErrorCode::ECliInvalidArg,
+                                    format!("invalid --lsn '{v}' (must be >= 1)"),
+                                ),
+                                format == OutputFormat::Json,
+                                false,
+                            );
+                        }
+                    }
+                }
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!("invalid --lsn '{v}' (must be positive integer)"),
+                        ),
+                        format == OutputFormat::Json,
+                        false,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--limit" => match next_arg_val(args, &mut i, "--limit") {
+                Ok(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+                    match v.parse::<usize>() {
+                        Ok(n) => limit_opt = Some(n),
+                        Err(_) => {
+                            return emit_cli_error(
+                                &WalError::new(
+                                    ErrorCode::ECliInvalidArg,
+                                    format!("invalid --limit '{v}'"),
+                                ),
+                                format == OutputFormat::Json,
+                                false,
+                            );
+                        }
+                    }
+                }
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!("invalid --limit '{v}' (must be non-negative integer)"),
+                        ),
+                        format == OutputFormat::Json,
+                        false,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--format" => match next_arg_val(args, &mut i, "--format") {
+                Ok(v) if v == "ndjson" => format = OutputFormat::Ndjson,
+                Ok(v) if v == "json" => format = OutputFormat::Json,
+                Ok(v) if v == "text" => format = OutputFormat::Text,
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!("invalid --format '{v}' (expected ndjson, json, or text)"),
+                        ),
+                        false,
+                        false,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            other => {
+                return emit_cli_error(
+                    &WalError::new(ErrorCode::ECliUsage, format!("unknown argument '{other}'")),
+                    format == OutputFormat::Json,
+                    false,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let is_json = format == OutputFormat::Json;
+    let (Some(sp), Some(dp), Some(target_lsn)) = (schema_path, dir_path, lsn_opt) else {
+        return emit_cli_error(
+            &WalError::new(
+                ErrorCode::ECliUsage,
+                "segments seek requires --schema <PATH|-> --dir <DIR> --lsn <U64>",
+            ),
+            is_json,
+            false,
+        );
+    };
+    if let Err(e) = validate_path_str(&dp) {
+        return emit_cli_error(&e, is_json, false);
+    }
+
+    let schema = match load_schema(&sp) {
+        Ok(s) => s,
+        Err(e) => return emit_cli_error(&e, is_json, false),
+    };
+
+    let limits = StreamingLimits::for_schema(&schema);
+    let set = match SegmentSet::open(
+        Path::new(&dp),
+        &schema,
+        RecoveryMode::Strict,
+        limits,
+        DEFAULT_INDEX_STRIDE,
+    ) {
+        Ok(s) => s,
+        Err(e) => return emit_cli_error(&e, is_json, true),
+    };
+
+    // Bounded two-pass streaming atomicity:
+    // Pass 1 validates every record in [target_lsn, target_lsn + limit) with zero stdout writes.
+    let pass1_stream = match set.seek_lsn(target_lsn) {
+        Ok(s) => s,
+        Err(e) => return emit_cli_error(&e, is_json, true),
+    };
+    let mut validated_count = 0usize;
+    for item in pass1_stream {
+        if let Some(max_n) = limit_opt {
+            if validated_count >= max_n {
+                break;
+            }
+        }
+        match item {
+            Ok(_) => validated_count += 1,
+            Err(e) => return emit_cli_error(&e, is_json, true),
+        }
+    }
+
+    // Pass 2 streams the verified records to stdout
+    let pass2_stream = match set.seek_lsn(target_lsn) {
+        Ok(s) => s,
+        Err(e) => return emit_cli_error(&e, is_json, true),
+    };
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
+    let write_res: Result<(), WalError> = (|| {
+        match format {
+            OutputFormat::Json => {
+                write!(
+                    out,
+                    "{{\"start_lsn\":{target_lsn},\"records_emitted\":{validated_count},\"records\":["
+                )
+                .map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}")))?;
+                for (emitted, item) in pass2_stream.take(validated_count).enumerate() {
+                    let irec = item?;
+                    if emitted > 0 {
+                        out.write_all(b",").map_err(|e| {
+                            WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}"))
+                        })?;
+                    }
+                    write!(
+                        out,
+                        "{{\"lsn\":{},\"segment_seq\":{},\"segment\":",
+                        irec.lsn, irec.segment_seq
+                    )
+                    .map_err(|e| {
+                        WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}"))
+                    })?;
+                    write_json_str(&mut out, &irec.segment_filename)?;
+                    write!(
+                        out,
+                        ",\"start_offset\":{},\"end_offset\":{},\"record\":",
+                        irec.record.start_offset, irec.record.end_offset
+                    )
+                    .map_err(|e| {
+                        WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}"))
+                    })?;
+                    write_json_str(&mut out, &irec.record.record_name)?;
+                    out.write_all(b",\"fields\":").map_err(|e| {
+                        WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}"))
+                    })?;
+                    write_fields_object_json(&mut out, &irec.record.fields)?;
+                    out.write_all(b"}").map_err(|e| {
+                        WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}"))
+                    })?;
+                }
+                out.write_all(b"]}\n").map_err(|e| {
+                    WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}"))
+                })?;
+            }
+            OutputFormat::Ndjson => {
+                for item in pass2_stream.take(validated_count) {
+                    let irec = item?;
+                    write!(out, "{{\"lsn\":{},\"record\":", irec.lsn).map_err(|e| {
+                        WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}"))
+                    })?;
+                    write_json_str(&mut out, &irec.record.record_name)?;
+                    out.write_all(b",\"fields\":").map_err(|e| {
+                        WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}"))
+                    })?;
+                    write_fields_object_json(&mut out, &irec.record.fields)?;
+                    out.write_all(b"}\n").map_err(|e| {
+                        WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}"))
+                    })?;
+                }
+            }
+            OutputFormat::Text | OutputFormat::Sarif => {
+                for item in pass2_stream.take(validated_count) {
+                    let irec = item?;
+                    writeln!(
+                        out,
+                        "lsn={} seq={} seg={} offset={}..{} record={}",
+                        irec.lsn,
+                        irec.segment_seq,
+                        irec.segment_filename,
+                        irec.record.start_offset,
+                        irec.record.end_offset,
+                        irec.record.record_name
+                    )
+                    .map_err(|e| {
+                        WalError::new(ErrorCode::EIoWrite, format!("stdout write: {e}"))
+                    })?;
+                }
+            }
+        }
+        out.flush()
+            .map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout flush: {e}")))
+    })();
+
+    if let Err(e) = write_res {
+        return emit_cli_error(&e, false, false);
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn cmd_segments_compact(args: &[String]) -> ExitCode {
+    let mut schema_path: Option<String> = None;
+    let mut dir_path: Option<String> = None;
+    let mut before_lsn_opt: Option<u64> = None;
+    let mut mode = CompactionMode::FullSegmentsOnly;
+    let mut saw_dry_run = false;
+    let mut saw_apply = false;
+    let mut break_stale_lock = false;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--schema" => match next_arg_val(args, &mut i, "--schema") {
+                Ok(v) => schema_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--dir" => match next_arg_val(args, &mut i, "--dir") {
+                Ok(v) => dir_path = Some(v),
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--before-lsn" => match next_arg_val(args, &mut i, "--before-lsn") {
+                Ok(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+                    match v.parse::<u64>() {
+                        Ok(n) if n >= 1 => before_lsn_opt = Some(n),
+                        _ => {
+                            return emit_cli_error(
+                                &WalError::new(
+                                    ErrorCode::ECliInvalidArg,
+                                    format!("invalid --before-lsn '{v}' (must be >= 1)"),
+                                ),
+                                format == OutputFormat::Json,
+                                false,
+                            );
+                        }
+                    }
+                }
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!("invalid --before-lsn '{v}' (must be positive integer)"),
+                        ),
+                        format == OutputFormat::Json,
+                        false,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--mode" => match next_arg_val(args, &mut i, "--mode") {
+                Ok(v) if v == "full-segments" => mode = CompactionMode::FullSegmentsOnly,
+                Ok(v) if v == "rewrite-boundary" => mode = CompactionMode::RewriteBoundary,
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!(
+                                "invalid --mode '{v}' (expected full-segments or rewrite-boundary)"
+                            ),
+                        ),
+                        format == OutputFormat::Json,
+                        false,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            "--dry-run" => saw_dry_run = true,
+            "--apply" => saw_apply = true,
+            "--break-stale-lock" => break_stale_lock = true,
+            "--format" => match next_arg_val(args, &mut i, "--format") {
+                Ok(v) if v == "text" => format = OutputFormat::Text,
+                Ok(v) if v == "json" => format = OutputFormat::Json,
+                Ok(v) => {
+                    return emit_cli_error(
+                        &WalError::new(
+                            ErrorCode::ECliInvalidArg,
+                            format!("invalid --format '{v}' (expected text or json)"),
+                        ),
+                        false,
+                        false,
+                    );
+                }
+                Err(e) => return emit_cli_error(&e, format == OutputFormat::Json, false),
+            },
+            other => {
+                return emit_cli_error(
+                    &WalError::new(ErrorCode::ECliUsage, format!("unknown argument '{other}'")),
+                    format == OutputFormat::Json,
+                    false,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let is_json = format == OutputFormat::Json;
+    if saw_dry_run && saw_apply {
+        return emit_cli_error(
+            &WalError::new(
+                ErrorCode::ECliInvalidArg,
+                "cannot pass both --dry-run and --apply to segments compact",
+            ),
+            is_json,
+            false,
+        );
+    }
+    let dry_run = !saw_apply;
+
+    let (Some(sp), Some(dp), Some(before_lsn)) = (schema_path, dir_path, before_lsn_opt) else {
+        return emit_cli_error(
+            &WalError::new(
+                ErrorCode::ECliUsage,
+                "segments compact requires --schema <PATH|-> --dir <DIR> --before-lsn <U64>",
+            ),
+            is_json,
+            false,
+        );
+    };
+    if let Err(e) = validate_path_str(&dp) {
+        return emit_cli_error(&e, is_json, false);
+    }
+
+    let schema = match load_schema(&sp) {
+        Ok(s) => s,
+        Err(e) => return emit_cli_error(&e, is_json, false),
+    };
+
+    let limits = StreamingLimits::for_schema(&schema);
+    let set = match SegmentSet::open(
+        Path::new(&dp),
+        &schema,
+        RecoveryMode::Strict,
+        limits,
+        DEFAULT_INDEX_STRIDE,
+    ) {
+        Ok(s) => s,
+        Err(e) => return emit_cli_error(&e, is_json, false),
+    };
+
+    let (_, report) =
+        match set.compact_through_lsn_with_options(before_lsn, mode, dry_run, break_stale_lock) {
+            Ok(v) => v,
+            Err(e) => return emit_cli_error(&e, is_json, false),
+        };
+
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
+    let write_res = match format {
+        OutputFormat::Json => write_compaction_report_json(&mut out, &report),
+        OutputFormat::Text | OutputFormat::Ndjson | OutputFormat::Sarif => writeln!(
+            out,
+            "dry_run={} applied={} mode={} compact_before_lsn={} new_epoch={} new_first_lsn={:?} next_lsn={} records_removed={} records_kept={} removed_files={}",
+            report.dry_run,
+            report.applied,
+            report.plan.mode.as_str(),
+            report.plan.compact_before_lsn,
+            report.new_epoch,
+            report.new_first_lsn,
+            report.next_lsn,
+            report.plan.records_removed,
+            report.plan.records_kept,
+            report.removed_files.len()
+        )
+        .map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout write failed: {e}"))),
+    };
+    if let Err(e) = write_res.and_then(|()| {
+        out.flush()
+            .map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout flush failed: {e}")))
+    }) {
+        return emit_cli_error(&e, false, false);
+    }
+
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let mut raw_args = std::env::args_os();
     let _program = raw_args.next();
@@ -1060,7 +2028,7 @@ fn main() -> ExitCode {
         return emit_cli_error(
             &WalError::new(
                 ErrorCode::ECliUsage,
-                "missing subcommand (expected validate-schema, emit-rust, encode, recover, or inspect)",
+                "missing subcommand (expected validate-schema, emit-rust, encode, recover, inspect, repair-dry-run, diff, or segments)",
             ),
             false,
             false,
@@ -1088,6 +2056,9 @@ fn main() -> ExitCode {
         "encode" => cmd_encode(&args[1..]),
         "recover" => cmd_recover(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
+        "repair-dry-run" => cmd_repair_dry_run(&args[1..]),
+        "diff" => cmd_diff(&args[1..]),
+        "segments" => cmd_segments(&args[1..]),
         other => emit_cli_error(
             &WalError::new(
                 ErrorCode::ECliUsage,

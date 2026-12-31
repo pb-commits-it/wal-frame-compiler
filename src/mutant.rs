@@ -24,6 +24,7 @@ pub enum Mutant {
     SkipStreamingCorruptionError,
     SkipLsnContinuityCheck,
     SkipManifestCrcCheck,
+    SkipRepairRefuseCorrupt,
 }
 
 impl Mutant {
@@ -46,6 +47,7 @@ impl Mutant {
             "skip-streaming-corruption-error" => Some(Self::SkipStreamingCorruptionError),
             "skip-lsn-continuity-check" => Some(Self::SkipLsnContinuityCheck),
             "skip-manifest-crc-check" => Some(Self::SkipManifestCrcCheck),
+            "skip-repair-refuse-corrupt" => Some(Self::SkipRepairRefuseCorrupt),
             _ => None,
         }
     }
@@ -69,6 +71,7 @@ impl Mutant {
             Self::SkipStreamingCorruptionError => "skip-streaming-corruption-error",
             Self::SkipLsnContinuityCheck => "skip-lsn-continuity-check",
             Self::SkipManifestCrcCheck => "skip-manifest-crc-check",
+            Self::SkipRepairRefuseCorrupt => "skip-repair-refuse-corrupt",
         }
     }
 }

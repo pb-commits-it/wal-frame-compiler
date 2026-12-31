@@ -684,6 +684,13 @@ fn write_hex_json_str<W: Write>(w: &mut W, data: &[u8]) -> Result<(), WalError> 
     w.write_all(b"\"").map_err(io_write_err)
 }
 
+pub fn write_fields_object_json<W: Write>(
+    w: &mut W,
+    fields: &[(String, FieldValue)],
+) -> Result<(), WalError> {
+    write_fields_object(w, fields)
+}
+
 fn write_fields_object<W: Write>(
     w: &mut W,
     fields: &[(String, FieldValue)],
@@ -712,7 +719,7 @@ fn write_fields_object<W: Write>(
     w.write_all(b"}").map_err(io_write_err)
 }
 
-fn write_decoded_record_json<W: Write>(w: &mut W, rec: &DecodedRecord) -> Result<(), WalError> {
+pub fn write_decoded_record_json<W: Write>(w: &mut W, rec: &DecodedRecord) -> Result<(), WalError> {
     write!(
         w,
         "{{\"index\":{},\"start_offset\":{},\"end_offset\":{},\"fragment_count\":{},\"record\":",

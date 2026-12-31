@@ -739,3 +739,103 @@ fn missing_lsn_continuity_and_manifest_crc_check_mutants_go_red() {
         "SkipManifestCrcCheck mutant must falsely accept corrupted manifest_crc32c"
     );
 }
+
+#[test]
+fn missing_repair_refuse_corrupt_mutant_goes_red() {
+    let tmp = TempDir::new("mutant-repair-refuse");
+    let sp = tmp.write_file("kv.walschema", fixture_schema("SCH-V01").as_bytes());
+
+    // 1. WAL-C01B (corrupt_interior under tolerate-corrupt-tail)
+    let c01b_path = tmp.write_file("c01b.wal", &fixture_wal("WAL-C01B"));
+    let green_int = run_cli(
+        &[
+            "repair-dry-run",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            c01b_path.to_str().unwrap(),
+            "--mode",
+            "tolerate-corrupt-tail",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(green_int.exit_code, Some(11));
+    assert_eq!(green_int.stdout_json().req("action").as_str(), "refuse");
+
+    let red_int = run_cli_with_env(
+        &[
+            "repair-dry-run",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            c01b_path.to_str().unwrap(),
+            "--mode",
+            "tolerate-corrupt-tail",
+            "--format",
+            "json",
+        ],
+        None,
+        &[(MUTANT_ENV_VAR, Mutant::SkipRepairRefuseCorrupt.as_str())],
+    );
+    assert_eq!(
+        red_int.exit_code,
+        Some(4),
+        "SkipRepairRefuseCorrupt mutant must wrongly suggest truncate on WAL-C01B"
+    );
+    assert_eq!(red_int.stdout_json().req("action").as_str(), "truncate");
+
+    // 2. Synthetic tolerate-mode corrupt_tail fixture: unknown fragment type 0x05 at tail
+    let mut bad_type_wal = fixture_wal("WAL-V02");
+    // Append a 7-byte header with raw_type = 0x05 at tail of the clean segment (after block alignment)
+    let rem = 32 - (bad_type_wal.len() % 32);
+    if rem < 7 {
+        bad_type_wal.resize(bad_type_wal.len() + rem, 0u8);
+    }
+    bad_type_wal.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x05]);
+    let unk_path = tmp.write_file("unk05.wal", &bad_type_wal);
+
+    let green_tail = run_cli(
+        &[
+            "repair-dry-run",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            unk_path.to_str().unwrap(),
+            "--mode",
+            "tolerate-corrupt-tail",
+            "--format",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(green_tail.exit_code, Some(10));
+    assert_eq!(green_tail.stdout_json().req("action").as_str(), "refuse");
+    assert_eq!(
+        green_tail.stdout_json().req("classification").as_str(),
+        "corrupt_tail"
+    );
+
+    let red_tail = run_cli_with_env(
+        &[
+            "repair-dry-run",
+            "--schema",
+            sp.to_str().unwrap(),
+            "--input",
+            unk_path.to_str().unwrap(),
+            "--mode",
+            "tolerate-corrupt-tail",
+            "--format",
+            "json",
+        ],
+        None,
+        &[(MUTANT_ENV_VAR, Mutant::SkipRepairRefuseCorrupt.as_str())],
+    );
+    assert_eq!(
+        red_tail.exit_code,
+        Some(4),
+        "SkipRepairRefuseCorrupt mutant must wrongly suggest truncate on tolerate-mode 0x05 corrupt_tail"
+    );
+    assert_eq!(red_tail.stdout_json().req("action").as_str(), "truncate");
+}
