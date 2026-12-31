@@ -645,3 +645,97 @@ fn missing_streaming_corruption_error_mutant_goes_red() {
         );
     }
 }
+
+#[test]
+fn missing_lsn_continuity_and_manifest_crc_check_mutants_go_red() {
+    use wal_frame_compiler::error::ErrorCode;
+    use wal_frame_compiler::schema::parse_and_validate_schema;
+    use wal_frame_compiler::segment_set::{
+        format_segment_filename, parse_and_validate_manifest, ManifestSegmentEntry, SegmentState,
+        WalSetManifest,
+    };
+
+    let schema = parse_and_validate_schema(&fixture_schema("SCH-V01")).expect("SCH-V01");
+
+    // 1. SkipLsnContinuityCheck: manifest with a gap (seg1 LSN 1..3, seg2 LSN 10..12)
+    let gap_manifest = WalSetManifest {
+        schema_name: schema.name.clone(),
+        schema_version: schema.version,
+        schema_crc32c: schema.schema_crc32c,
+        block_size: schema.block_size,
+        set_id: 42,
+        epoch: 2,
+        next_lsn: 12,
+        next_seq: 3,
+        segments: vec![
+            ManifestSegmentEntry {
+                seq: 1,
+                base_lsn: 1,
+                record_count: 2,
+                file_bytes: 40,
+                crc32c: 0x1111_2222,
+                state: SegmentState::Sealed,
+                filename: format_segment_filename(1, 1).unwrap(),
+            },
+            ManifestSegmentEntry {
+                seq: 2,
+                base_lsn: 10,
+                record_count: 2,
+                file_bytes: 40,
+                crc32c: 0x3333_4444,
+                state: SegmentState::Active,
+                filename: format_segment_filename(2, 10).unwrap(),
+            },
+        ],
+    };
+    let gap_bytes = gap_manifest.serialize();
+
+    // Production fails closed with E_SEG_GAP
+    let green_gap = parse_and_validate_manifest(gap_bytes.as_bytes(), &schema)
+        .expect_err("gap manifest must be rejected");
+    assert_eq!(green_gap.code, ErrorCode::ESegGap);
+
+    // Mutant falsely accepts gap manifest
+    let red_gap = with_mutant(Mutant::SkipLsnContinuityCheck, || {
+        parse_and_validate_manifest(gap_bytes.as_bytes(), &schema)
+    });
+    assert!(
+        red_gap.is_ok(),
+        "SkipLsnContinuityCheck mutant must falsely accept LSN gap manifest"
+    );
+
+    // 2. SkipManifestCrcCheck: valid manifest with corrupted manifest_crc32c
+    let valid_manifest = WalSetManifest {
+        schema_name: schema.name.clone(),
+        schema_version: schema.version,
+        schema_crc32c: schema.schema_crc32c,
+        block_size: schema.block_size,
+        set_id: 77,
+        epoch: 1,
+        next_lsn: 1,
+        next_seq: 1,
+        segments: Vec::new(),
+    };
+    let mut bad_crc_text = valid_manifest.serialize();
+    let last_hex_pos = bad_crc_text.rfind("0x").expect("crc hex prefix") + 2;
+    let replacement = if bad_crc_text.as_bytes()[last_hex_pos] == b'0' {
+        "1"
+    } else {
+        "0"
+    };
+    bad_crc_text.replace_range(last_hex_pos..last_hex_pos + 1, replacement);
+
+    // Production fails closed with E_SEG_MANIFEST_CORRUPT
+    let green_crc = parse_and_validate_manifest(bad_crc_text.as_bytes(), &schema)
+        .expect_err("corrupted manifest CRC must be rejected");
+    assert_eq!(green_crc.code, ErrorCode::ESegManifestCorrupt);
+
+    // Mutant falsely accepts corrupted manifest CRC
+    let red_crc = with_mutant(Mutant::SkipManifestCrcCheck, || {
+        parse_and_validate_manifest(bad_crc_text.as_bytes(), &schema)
+    });
+    assert!(
+        red_crc.is_ok(),
+        "SkipManifestCrcCheck mutant must falsely accept corrupted manifest_crc32c"
+    );
+}

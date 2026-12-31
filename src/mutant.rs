@@ -22,6 +22,8 @@ pub enum Mutant {
     SkipDecodedFieldCap,
     SkipEncodeSegmentCapAndStream,
     SkipStreamingCorruptionError,
+    SkipLsnContinuityCheck,
+    SkipManifestCrcCheck,
 }
 
 impl Mutant {
@@ -42,6 +44,8 @@ impl Mutant {
             "skip-decoded-field-cap" => Some(Self::SkipDecodedFieldCap),
             "skip-encode-segment-cap-and-stream" => Some(Self::SkipEncodeSegmentCapAndStream),
             "skip-streaming-corruption-error" => Some(Self::SkipStreamingCorruptionError),
+            "skip-lsn-continuity-check" => Some(Self::SkipLsnContinuityCheck),
+            "skip-manifest-crc-check" => Some(Self::SkipManifestCrcCheck),
             _ => None,
         }
     }
@@ -63,6 +67,8 @@ impl Mutant {
             Self::SkipDecodedFieldCap => "skip-decoded-field-cap",
             Self::SkipEncodeSegmentCapAndStream => "skip-encode-segment-cap-and-stream",
             Self::SkipStreamingCorruptionError => "skip-streaming-corruption-error",
+            Self::SkipLsnContinuityCheck => "skip-lsn-continuity-check",
+            Self::SkipManifestCrcCheck => "skip-manifest-crc-check",
         }
     }
 }

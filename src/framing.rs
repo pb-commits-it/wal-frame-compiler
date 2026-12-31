@@ -89,6 +89,31 @@ impl WalEncoder {
         }
     }
 
+    /// Reconstructs a `WalEncoder` initialized from a manifest-verified committed segment prefix.
+    pub fn from_verified_prefix(schema: &Schema, prefix: Vec<u8>) -> Result<Self, WalError> {
+        if prefix.len() > schema.max_segment_bytes {
+            return Err(WalError::new(
+                ErrorCode::EIoSegmentTooLarge,
+                format!(
+                    "verified prefix size {} exceeds schema max_segment_bytes {}",
+                    prefix.len(),
+                    schema.max_segment_bytes
+                ),
+            ));
+        }
+        Ok(Self {
+            block_size: schema.block_size,
+            max_segment_bytes: schema.max_segment_bytes,
+            buf: prefix,
+        })
+    }
+
+    /// Returns the exact framed wire byte delta required to append a logical record of
+    /// `payload_len` bytes at the encoder's current position, or `None` on overflow.
+    pub fn projected_framed_bytes(&self, payload_len: usize) -> Option<usize> {
+        self.compute_framed_bytes(payload_len)
+    }
+
     fn should_pad(leftover: usize) -> bool {
         #[cfg(feature = "mutants")]
         {

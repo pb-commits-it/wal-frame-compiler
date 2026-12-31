@@ -10,4 +10,5 @@ pub mod json_io;
 pub mod mutant;
 pub mod recovery;
 pub mod schema;
+pub mod segment_set;
 pub mod streaming;

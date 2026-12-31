@@ -14,9 +14,25 @@ pub enum ErrorCode {
     EIoRead,
     EIoWrite,
     EIoUnsafeOutputPath,
+    EIoUnsafeInputPath,
     EIoSegmentTooLarge,
     EIoTooManyRecords,
     EIoTooManyFields,
+
+    // Segmented WAL operational & manifest errors (exit 2, 10, 11)
+    ESegLocked,
+    ESegInvalidName,
+    ESegTooManySegments,
+    ESegLsnNotFound,
+    ESegFinalCorruptTail,
+    ESegFinalCorruptInterior,
+    ESegGap,
+    ESegOverlap,
+    ESegNonFinalFault,
+    ESegLsnOverflow,
+    ESegManifestCorrupt,
+    ESegManifestMismatch,
+    ESegChangedSinceOpen,
 
     // Schema validation errors (exit 3)
     ESchemaTooLarge,
@@ -88,9 +104,23 @@ impl ErrorCode {
             Self::EIoRead => "E_IO_READ",
             Self::EIoWrite => "E_IO_WRITE",
             Self::EIoUnsafeOutputPath => "E_IO_UNSAFE_OUTPUT_PATH",
+            Self::EIoUnsafeInputPath => "E_IO_UNSAFE_INPUT_PATH",
             Self::EIoSegmentTooLarge => "E_IO_SEGMENT_TOO_LARGE",
             Self::EIoTooManyRecords => "E_IO_TOO_MANY_RECORDS",
             Self::EIoTooManyFields => "E_IO_TOO_MANY_FIELDS",
+            Self::ESegLocked => "E_SEG_LOCKED",
+            Self::ESegInvalidName => "E_SEG_INVALID_NAME",
+            Self::ESegTooManySegments => "E_SEG_TOO_MANY_SEGMENTS",
+            Self::ESegLsnNotFound => "E_SEG_LSN_NOT_FOUND",
+            Self::ESegFinalCorruptTail => "E_SEG_FINAL_CORRUPT_TAIL",
+            Self::ESegFinalCorruptInterior => "E_SEG_FINAL_CORRUPT_INTERIOR",
+            Self::ESegGap => "E_SEG_GAP",
+            Self::ESegOverlap => "E_SEG_OVERLAP",
+            Self::ESegNonFinalFault => "E_SEG_NON_FINAL_FAULT",
+            Self::ESegLsnOverflow => "E_SEG_LSN_OVERFLOW",
+            Self::ESegManifestCorrupt => "E_SEG_MANIFEST_CORRUPT",
+            Self::ESegManifestMismatch => "E_SEG_MANIFEST_MISMATCH",
+            Self::ESegChangedSinceOpen => "E_SEG_CHANGED_SINCE_OPEN",
             Self::ESchemaTooLarge => "E_SCHEMA_TOO_LARGE",
             Self::ESchemaInvalidUtf8 => "E_SCHEMA_INVALID_UTF8",
             Self::ESchemaNulByte => "E_SCHEMA_NUL_BYTE",
@@ -152,9 +182,14 @@ impl ErrorCode {
             | Self::EIoRead
             | Self::EIoWrite
             | Self::EIoUnsafeOutputPath
+            | Self::EIoUnsafeInputPath
             | Self::EIoSegmentTooLarge
             | Self::EIoTooManyRecords
-            | Self::EIoTooManyFields => 2,
+            | Self::EIoTooManyFields
+            | Self::ESegLocked
+            | Self::ESegInvalidName
+            | Self::ESegTooManySegments
+            | Self::ESegLsnNotFound => 2,
             Self::ESchemaTooLarge
             | Self::ESchemaInvalidUtf8
             | Self::ESchemaNulByte
@@ -203,7 +238,16 @@ impl ErrorCode {
             | Self::EFrameLengthExceedsBlock
             | Self::EFrameCrcMismatch
             | Self::EFrameBadSequence
-            | Self::EFrameRecordTooLarge => 10,
+            | Self::EFrameRecordTooLarge
+            | Self::ESegFinalCorruptTail => 10,
+            Self::ESegFinalCorruptInterior
+            | Self::ESegGap
+            | Self::ESegOverlap
+            | Self::ESegNonFinalFault
+            | Self::ESegLsnOverflow
+            | Self::ESegManifestCorrupt
+            | Self::ESegManifestMismatch
+            | Self::ESegChangedSinceOpen => 11,
         }
     }
 }
