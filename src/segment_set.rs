@@ -21,20 +21,33 @@
 //!   `O(active_segment_bytes)`.
 //! - [`SegmentSet::open`] validates `MANIFEST.walset` and streams every manifested
 //!   segment once (`O(total_bytes)`) to verify whole-file / committed-prefix
-//!   Castagnoli CRC-32C and build bounded sparse LSN checkpoints; subsequent
-//!   [`SegmentSet::seek_lsn`] lookups are `O(log S + log(N/stride) + stride)`.
-//! - Single-writer exclusivity uses a portable `create_new` `.walset.lock` file
-//!   recording `pid`, `host`, `created_utc_secs`, and (on Linux) `pid_ns`.
-//!   Read-only [`SegmentSet::open`] and [`SegmentSet::inspect_dir`] never acquire
+//!   Castagnoli CRC-32C and build bounded sparse LSN checkpoints (capped at
+//!   [`MAX_SPARSE_INDEX_ENTRIES`]); subsequent [`SegmentSet::seek_lsn`] lookups
+//!   are `O(log S + log(N/stride) + stride)` within the sparse-index budget
+//!   (segments past the budget stream from offset `0`). If a concurrent writer
+//!   syncs or compacts while a `SegmentSet` is open, `seek_lsn` fails closed
+//!   with `E_SEG_CHANGED_SINCE_OPEN` and the reader should reopen.
+//! - Single-writer exclusivity uses an atomically published `.walset.lock` file
+//!   recording `pid`, `host`, `token`, `created_utc_secs`, and (on Linux)
+//!   `pid_ns` and `boot_id`. Stale-lock recovery (`break_stale_lock`) verifies
+//!   procfs availability, host, mandatory `pid_ns`, `boot_id` (when recorded),
+//!   and dead PID through a single open file descriptor, serializes breakers
+//!   via an inode-keyed `.walset.break.<dev>.<ino>` claim while keeping the
+//!   stale inode pinned open, and atomically replaces `.walset.lock` via
+//!   `rename`. `Drop` unlinks `.walset.lock` only when on-disk `(dev, ino)` and
+//!   `token` still match the instance that created it. Read-only
+//!   [`SegmentSet::open`] and [`SegmentSet::inspect_dir`] never acquire
 //!   `.walset.lock`.
-//! - When [`SegmentedWalWriter::open`] encounters an active segment longer than
-//!   its manifest-committed prefix, or unreferenced `.wal` files at or above the
-//!   committed LSN floor, it preserves the original bytes inside `<dir>/quarantine/`
-//!   before truncating or moving them. `<dir>/quarantine/` is never emptied
-//!   automatically; operators should inspect and prune it manually once archived
-//!   data is no longer needed. A crash between a new segment's rename and its
-//!   first manifest commit, or during `RewriteBoundary` compaction prior to
-//!   manifest commit, routinely leaves a preserved entry in `quarantine/`.
+//! - When [`SegmentedWalWriter::open`] or live [`SegmentSet::compact_through_lsn`]
+//!   encounters an active segment longer than its manifest-committed prefix (or
+//!   when writer open encounters unreferenced `.wal` files at or above the
+//!   committed LSN floor), it preserves the full original bytes inside
+//!   `<dir>/quarantine/` before truncating, unlinking, or moving them.
+//!   `<dir>/quarantine/` is never emptied automatically; operators should
+//!   inspect and prune it manually once archived data is no longer needed. A
+//!   crash between a new segment's rename and its first manifest commit, or
+//!   during `RewriteBoundary` compaction prior to manifest commit, routinely
+//!   leaves a preserved entry in `quarantine/`.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -609,6 +622,8 @@ struct LockMetadata {
     pid: u32,
     host: String,
     pid_ns: Option<String>,
+    boot_id: Option<String>,
+    token: Option<String>,
     created_utc_secs: u64,
 }
 
@@ -616,6 +631,17 @@ fn sanitize_hostname(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > 255
+        || trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_lock_field(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
         || trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
     {
         return None;
@@ -651,17 +677,57 @@ pub fn local_lock_hostname() -> Option<String> {
 
 fn local_pid_namespace(proc_root: &Path) -> Option<String> {
     let link = fs::read_link(proc_root.join("self/ns/pid")).ok()?;
-    let s = link.to_str()?.trim();
-    if s.is_empty() || s.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
-        return None;
+    sanitize_lock_field(link.to_str()?, 128)
+}
+
+fn local_boot_id(proc_root: &Path) -> Option<String> {
+    let raw = fs::read_to_string(proc_root.join("sys/kernel/random/boot_id")).ok()?;
+    sanitize_lock_field(&raw, 128)
+}
+
+/// Returns the local Linux PID namespace identifier (`/proc/self/ns/pid`) when readable.
+pub fn local_lock_pid_namespace() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        local_pid_namespace(Path::new("/proc"))
     }
-    Some(s.to_string())
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Returns the local Linux kernel boot ID (`/proc/sys/kernel/random/boot_id`) when readable.
+pub fn local_lock_boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        local_boot_id(Path::new("/proc"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn generate_lock_token(dir_ino: u64, file_ino: u64) -> String {
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let pid = u64::from(std::process::id());
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut s = splitmix64_mix(now_nanos ^ pid.rotate_left(19));
+    s = splitmix64_mix(s ^ seq.rotate_left(7) ^ dir_ino);
+    s = splitmix64_mix(s ^ file_ino.rotate_left(29));
+    format!("{s:016x}")
 }
 
 fn parse_lock_metadata(text: &str) -> Result<LockMetadata, String> {
     let mut pid: Option<u32> = None;
     let mut host: Option<String> = None;
     let mut pid_ns: Option<String> = None;
+    let mut boot_id: Option<String> = None;
+    let mut token: Option<String> = None;
     let mut created_utc_secs: Option<u64> = None;
 
     for raw_line in text.lines() {
@@ -691,10 +757,20 @@ fn parse_lock_metadata(text: &str) -> Result<LockMetadata, String> {
                 host = Some(clean);
             }
             "pid_ns" => {
-                if v.is_empty() || v.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
-                    return Err(format!("invalid pid_ns value '{v}'"));
+                let clean = sanitize_lock_field(v, 128)
+                    .ok_or_else(|| format!("invalid pid_ns value '{v}'"))?;
+                pid_ns = Some(clean);
+            }
+            "boot_id" => {
+                let clean = sanitize_lock_field(v, 128)
+                    .ok_or_else(|| format!("invalid boot_id value '{v}'"))?;
+                boot_id = Some(clean);
+            }
+            "token" => {
+                if v.is_empty() || v.len() > 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("invalid token value '{v}'"));
                 }
-                pid_ns = Some(v.to_string());
+                token = Some(v.to_string());
             }
             "created_utc_secs" => {
                 if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
@@ -718,24 +794,34 @@ fn parse_lock_metadata(text: &str) -> Result<LockMetadata, String> {
         pid,
         host,
         pid_ns,
+        boot_id,
+        token,
         created_utc_secs,
     })
 }
 
-fn read_lock_file_text(lock_path: &Path) -> Result<String, WalError> {
-    let vf = open_verified_regular_file(lock_path)?;
-    if vf.len > MAX_LOCK_FILE_BYTES {
+fn read_lock_text_from_file(
+    lock_path: &Path,
+    file: &mut File,
+    known_len: u64,
+) -> Result<String, WalError> {
+    if known_len > MAX_LOCK_FILE_BYTES {
         return Err(WalError::new(
             ErrorCode::ESegLocked,
             format!(
-                "lock file '{}' exceeds maximum metadata size ({} B)",
-                lock_path.display(),
-                vf.len
+                "lock file '{}' exceeds maximum metadata size ({known_len} B)",
+                lock_path.display()
             ),
         ));
     }
+    file.seek(SeekFrom::Start(0)).map_err(|e| {
+        WalError::new(
+            ErrorCode::ESegLocked,
+            format!("cannot seek lock file '{}': {e}", lock_path.display()),
+        )
+    })?;
     let mut bytes = Vec::new();
-    let mut limited = vf.file.take(MAX_LOCK_FILE_BYTES + 1);
+    let mut limited = file.take(MAX_LOCK_FILE_BYTES + 1);
     limited.read_to_end(&mut bytes).map_err(|e| {
         WalError::new(
             ErrorCode::ESegLocked,
@@ -759,15 +845,24 @@ fn read_lock_file_text(lock_path: &Path) -> Result<String, WalError> {
     })
 }
 
-/// Verifies whether an existing `.walset.lock` can be proven stale on a platform
-/// with procfs PID-liveness inspection. Always fails closed when procfs is
-/// unavailable, lock metadata cannot be parsed, hostname differs, PID namespace
-/// differs, or the recorded PID is still alive.
-fn verify_lock_provably_stale(
+fn read_lock_file_text(lock_path: &Path) -> Result<String, WalError> {
+    let mut vf = open_verified_regular_file(lock_path)?;
+    read_lock_text_from_file(lock_path, &mut vf.file, vf.len)
+}
+
+/// Verifies whether an already-opened `.walset.lock` file handle can be proven
+/// stale on a platform with procfs PID-liveness inspection. Always fails closed
+/// when procfs is unavailable, lock metadata cannot be parsed or exceeds size
+/// bounds, hostname differs, PID namespace is missing or differs, recorded
+/// `boot_id` differs, or the recorded PID is still alive.
+fn verify_lock_handle_provably_stale(
     lock_path: &Path,
+    file: &mut File,
+    len: u64,
     proc_root: Option<&Path>,
     local_host: Option<&str>,
     local_ns: Option<&str>,
+    local_boot: Option<&str>,
 ) -> Result<LockMetadata, WalError> {
     let Some(proc_dir) = proc_root else {
         return Err(WalError::new(
@@ -803,7 +898,18 @@ fn verify_lock_provably_stale(
         ));
     };
 
-    let text = read_lock_file_text(lock_path)?;
+    let Some(cur_ns) = local_ns.and_then(|s| sanitize_lock_field(s, 128)) else {
+        return Err(WalError::new(
+            ErrorCode::ESegLocked,
+            format!(
+                "refusing --break-stale-lock on '{}': cannot determine local PID namespace to verify lock owner; remove manually only after confirming no writer is active: rm {}",
+                lock_path.display(),
+                lock_path.display()
+            ),
+        ));
+    };
+
+    let text = read_lock_text_from_file(lock_path, file, len)?;
     let meta = parse_lock_metadata(&text).map_err(|reason| {
         WalError::new(
             ErrorCode::ESegLocked,
@@ -829,18 +935,49 @@ fn verify_lock_provably_stale(
         ));
     }
 
-    if let Some(ref lock_ns) = meta.pid_ns {
-        match local_ns {
-            Some(cur_ns) if cur_ns == lock_ns => {}
-            Some(cur_ns) => {
+    match meta.pid_ns.as_deref() {
+        Some(lock_ns) if lock_ns == cur_ns => {}
+        Some(lock_ns) => {
+            return Err(WalError::new(
+                ErrorCode::ESegLocked,
+                format!(
+                    "refusing --break-stale-lock on '{}': lock PID namespace '{}' differs from local '{}' (pid={}); remove manually only after confirming no writer is active: rm {}",
+                    lock_path.display(),
+                    lock_ns,
+                    cur_ns,
+                    meta.pid,
+                    lock_path.display()
+                ),
+            ));
+        }
+        None => {
+            return Err(WalError::new(
+                ErrorCode::ESegLocked,
+                format!(
+                    "refusing --break-stale-lock on '{}': lock metadata lacks 'pid_ns' (pid={}, host='{}'); cannot prove PID namespace matches local '{}'; remove manually only after confirming no writer is active: rm {}",
+                    lock_path.display(),
+                    meta.pid,
+                    meta.host,
+                    cur_ns,
+                    lock_path.display()
+                ),
+            ));
+        }
+    }
+
+    if let Some(ref lock_boot) = meta.boot_id {
+        match local_boot.and_then(|s| sanitize_lock_field(s, 128)) {
+            Some(ref cur_boot) if cur_boot == lock_boot => {}
+            Some(ref cur_boot) => {
                 return Err(WalError::new(
                     ErrorCode::ESegLocked,
                     format!(
-                        "refusing --break-stale-lock on '{}': lock PID namespace '{}' differs from local '{}' (pid={}); remove manually only after confirming no writer is active: rm {}",
+                        "refusing --break-stale-lock on '{}': lock boot_id '{}' differs from local '{}' (pid={}, host='{}'); remove manually only after confirming no writer is active: rm {}",
                         lock_path.display(),
-                        lock_ns,
-                        cur_ns,
+                        lock_boot,
+                        cur_boot,
                         meta.pid,
+                        meta.host,
                         lock_path.display()
                     ),
                 ));
@@ -849,9 +986,9 @@ fn verify_lock_provably_stale(
                 return Err(WalError::new(
                     ErrorCode::ESegLocked,
                     format!(
-                        "refusing --break-stale-lock on '{}': cannot verify local PID namespace against lock '{}' (pid={}); remove manually: rm {}",
+                        "refusing --break-stale-lock on '{}': cannot read local boot_id to verify lock '{}' (pid={}); remove manually: rm {}",
                         lock_path.display(),
-                        lock_ns,
+                        lock_boot,
                         meta.pid,
                         lock_path.display()
                     ),
@@ -895,13 +1032,276 @@ fn verify_lock_provably_stale(
     }
 }
 
+#[cfg(test)]
+fn verify_lock_provably_stale(
+    lock_path: &Path,
+    proc_root: Option<&Path>,
+    local_host: Option<&str>,
+    local_ns: Option<&str>,
+    local_boot: Option<&str>,
+) -> Result<LockMetadata, WalError> {
+    let mut vf = open_verified_regular_file(lock_path)?;
+    verify_lock_handle_provably_stale(
+        lock_path,
+        &mut vf.file,
+        vf.len,
+        proc_root,
+        local_host,
+        local_ns,
+        local_boot,
+    )
+}
+
+fn format_lock_payload(token: &str) -> String {
+    let pid = std::process::id();
+    let host = local_lock_hostname().unwrap_or_else(|| "unknown".to_string());
+    let created_utc_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let pid_ns = local_lock_pid_namespace();
+    let boot_id = local_lock_boot_id();
+
+    let mut payload = format!("pid={pid}\nhost={host}\n");
+    if let Some(ns) = pid_ns {
+        payload.push_str(&format!("pid_ns={ns}\n"));
+    }
+    if let Some(bid) = boot_id {
+        payload.push_str(&format!("boot_id={bid}\n"));
+    }
+    payload.push_str(&format!("token={token}\n"));
+    payload.push_str(&format!("created_utc_secs={created_utc_secs}\n"));
+    payload
+}
+
+struct PreparedLockFile {
+    tmp_path: PathBuf,
+    file: File,
+    dev: u64,
+    ino: u64,
+    token: String,
+}
+
+fn create_prepared_lock_file(dir: &Path, prefix: &str) -> Result<PreparedLockFile, WalError> {
+    let dir_ino = verify_real_directory(dir)?;
+    let pid = std::process::id();
+    let mut opened: Option<(PathBuf, File)> = None;
+    for _ in 0..16 {
+        let ctr = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!("{prefix}.{pid}.{ctr}"));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(WalError::new(
+                    ErrorCode::EIoWrite,
+                    format!(
+                        "cannot create temporary lock file '{}': {e}",
+                        tmp_path.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(WalError::new(
+            ErrorCode::EIoWrite,
+            format!(
+                "exhausted temporary lock file attempts in '{}'",
+                dir.display()
+            ),
+        ));
+    };
+
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(WalError::new(
+                ErrorCode::EIoWrite,
+                format!(
+                    "cannot fstat temporary lock file '{}': {e}",
+                    tmp_path.display()
+                ),
+            ));
+        }
+    };
+    #[cfg(unix)]
+    let (dev, ino) = (meta.dev(), meta.ino());
+    #[cfg(not(unix))]
+    let (dev, ino) = {
+        let _ = meta;
+        (0u64, 0u64)
+    };
+
+    let token = generate_lock_token(dir_ino, ino);
+    let payload = format_lock_payload(&token);
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(payload.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(WalError::new(
+            ErrorCode::EIoWrite,
+            format!("failed writing lock file '{}': {e}", tmp_path.display()),
+        ));
+    }
+
+    Ok(PreparedLockFile {
+        tmp_path,
+        file,
+        dev,
+        ino,
+        token,
+    })
+}
+
+fn lock_path_matches_owner(
+    path: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
+    expected_token: &str,
+) -> bool {
+    let Ok(sm) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if sm.file_type().is_symlink() || !sm.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if sm.dev() != expected_dev || sm.ino() != expected_ino {
+        return false;
+    }
+    let Ok(mut vf) = open_verified_regular_file(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    if vf.dev != expected_dev || vf.ino != expected_ino {
+        return false;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (expected_dev, expected_ino);
+    }
+    let Ok(text) = read_lock_text_from_file(path, &mut vf.file, vf.len) else {
+        return false;
+    };
+    parse_lock_metadata(&text)
+        .ok()
+        .and_then(|m| m.token)
+        .as_deref()
+        == Some(expected_token)
+}
+
+struct BreakClaimGuard {
+    dir: PathBuf,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    token: String,
+    _held_file: File,
+}
+
+impl BreakClaimGuard {
+    fn acquire(dir: &Path, stale_dev: u64, stale_ino: u64) -> Result<Self, WalError> {
+        let claim_path = dir.join(format!(".walset.break.{stale_dev}.{stale_ino}"));
+        let prepared = create_prepared_lock_file(dir, ".walset.break-tmp")?;
+        match fs::hard_link(&prepared.tmp_path, &claim_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&prepared.tmp_path);
+                if let Err(e) = fsync_dir(dir) {
+                    if lock_path_matches_owner(
+                        &claim_path,
+                        prepared.dev,
+                        prepared.ino,
+                        &prepared.token,
+                    ) {
+                        let _ = fs::remove_file(&claim_path);
+                    }
+                    return Err(e);
+                }
+                Ok(Self {
+                    dir: dir.to_path_buf(),
+                    path: claim_path,
+                    dev: prepared.dev,
+                    ino: prepared.ino,
+                    token: prepared.token,
+                    _held_file: prepared.file,
+                })
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                drop(prepared.file);
+                let _ = fs::remove_file(&prepared.tmp_path);
+                Err(WalError::new(
+                    ErrorCode::ESegLocked,
+                    format!(
+                        "stale-lock break claim '{}' already exists (another breaker is active or crashed mid-break); verify no writer is running and inspect '{}'",
+                        claim_path.display(),
+                        dir.join(LOCK_FILENAME).display()
+                    ),
+                ))
+            }
+            Err(e) => {
+                drop(prepared.file);
+                let _ = fs::remove_file(&prepared.tmp_path);
+                Err(WalError::new(
+                    ErrorCode::EIoWrite,
+                    format!(
+                        "failed creating stale-lock break claim '{}': {e}",
+                        claim_path.display()
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+impl Drop for BreakClaimGuard {
+    fn drop(&mut self) {
+        if lock_path_matches_owner(&self.path, self.dev, self.ino, &self.token) {
+            let _ = fs::remove_file(&self.path);
+            let _ = fsync_dir(&self.dir);
+        }
+    }
+}
+
 struct WalSetLock {
     dir: PathBuf,
     path: PathBuf,
+    dev: u64,
+    ino: u64,
+    token: String,
+    _held_file: File,
 }
 
 impl WalSetLock {
     fn acquire(dir: &Path, break_stale_lock: bool) -> Result<Self, WalError> {
+        Self::acquire_with_hooks(dir, break_stale_lock, || {}, || {})
+    }
+
+    fn acquire_with_hooks<VerifyHook, ClaimHook>(
+        dir: &Path,
+        break_stale_lock: bool,
+        after_verify: VerifyHook,
+        after_claim: ClaimHook,
+    ) -> Result<Self, WalError>
+    where
+        VerifyHook: FnOnce(),
+        ClaimHook: FnOnce(),
+    {
         let lock_path = dir.join(LOCK_FILENAME);
         match Self::try_create_new(dir, &lock_path) {
             Ok(lock) => return Ok(lock),
@@ -920,33 +1320,162 @@ impl WalSetLock {
         };
         let local_host = local_lock_hostname();
         let local_ns = proc_root.and_then(local_pid_namespace);
+        let local_boot = proc_root.and_then(local_boot_id);
 
-        let _stale_meta = verify_lock_provably_stale(
+        // Open `.walset.lock` ONCE and keep the file handle open until replacement
+        // completes so the kernel cannot recycle `(stale_vf.dev, stale_vf.ino)` while
+        // we verify and atomically replace it.
+        let mut stale_vf = match open_verified_regular_file(&lock_path) {
+            Ok(vf) => vf,
+            Err(e) => {
+                if fs::symlink_metadata(&lock_path)
+                    .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+                {
+                    return match Self::try_create_new(dir, &lock_path) {
+                        Ok(lock) => Ok(lock),
+                        Err(CreateLockErr::AlreadyExists) => {
+                            Err(Self::format_locked_error(&lock_path))
+                        }
+                        Err(CreateLockErr::Other(err)) => Err(err),
+                    };
+                }
+                return Err(e);
+            }
+        };
+
+        let _stale_meta = verify_lock_handle_provably_stale(
             &lock_path,
+            &mut stale_vf.file,
+            stale_vf.len,
             proc_root,
             local_host.as_deref(),
             local_ns.as_deref(),
+            local_boot.as_deref(),
         )?;
 
-        // Replace dead-PID lock: unlink and immediately re-acquire via create_new(true).
-        // If another writer races in, create_new returns AlreadyExists and fails closed.
-        fs::remove_file(&lock_path).map_err(|e| {
-            WalError::new(
-                ErrorCode::ESegLocked,
-                format!("failed removing stale lock '{}': {e}", lock_path.display()),
-            )
-        })?;
-        fsync_dir(dir)?;
+        after_verify();
 
-        match Self::try_create_new(dir, &lock_path) {
-            Ok(lock) => Ok(lock),
-            Err(CreateLockErr::AlreadyExists) => Err(Self::format_locked_error(&lock_path)),
-            Err(CreateLockErr::Other(err)) => Err(err),
+        // Serialize all breakers targeting this exact stale inode via an atomic
+        // `create_new` claim file `.walset.break.<dev>.<ino>`.
+        let claim = BreakClaimGuard::acquire(dir, stale_vf.dev, stale_vf.ino)?;
+
+        after_claim();
+
+        // Re-check `.walset.lock` identity under the break claim while `stale_vf.file`
+        // pins `stale_vf.ino`. If another process already replaced or removed it,
+        // abort cleanly without ever modifying `.walset.lock`.
+        let cur_sm = match fs::symlink_metadata(&lock_path) {
+            Ok(sm) => sm,
+            Err(_) => return Err(Self::format_locked_error(&lock_path)),
+        };
+        if cur_sm.file_type().is_symlink() || !cur_sm.file_type().is_file() {
+            return Err(WalError::new(
+                ErrorCode::EIoUnsafeInputPath,
+                format!(
+                    "lock path '{}' became a symlink or non-regular file during stale break",
+                    lock_path.display()
+                ),
+            ));
         }
+        #[cfg(unix)]
+        if cur_sm.dev() != stale_vf.dev || cur_sm.ino() != stale_vf.ino {
+            return Err(Self::format_locked_error(&lock_path));
+        }
+
+        // Prepare our new lock file and atomically replace `.walset.lock` via rename
+        // (zero window where `.walset.lock` is absent).
+        let prepared = create_prepared_lock_file(dir, ".walset.lock.tmp")?;
+        if let Err(e) = fs::rename(&prepared.tmp_path, &lock_path) {
+            drop(prepared.file);
+            let _ = fs::remove_file(&prepared.tmp_path);
+            return Err(WalError::new(
+                ErrorCode::EIoWrite,
+                format!(
+                    "failed atomically replacing stale lock '{}': {e}",
+                    lock_path.display()
+                ),
+            ));
+        }
+        if let Err(e) = fsync_dir(dir) {
+            let lock_cleanup = Self {
+                dir: dir.to_path_buf(),
+                path: lock_path,
+                dev: prepared.dev,
+                ino: prepared.ino,
+                token: prepared.token,
+                _held_file: prepared.file,
+            };
+            drop(lock_cleanup);
+            return Err(e);
+        }
+
+        drop(claim);
+        drop(stale_vf);
+
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            path: lock_path,
+            dev: prepared.dev,
+            ino: prepared.ino,
+            token: prepared.token,
+            _held_file: prepared.file,
+        })
     }
 
     fn try_create_new(dir: &Path, lock_path: &Path) -> Result<Self, CreateLockErr> {
+        let prepared = match create_prepared_lock_file(dir, ".walset.lock.tmp") {
+            Ok(p) => p,
+            Err(e) => return Err(CreateLockErr::Other(e)),
+        };
+
+        match fs::hard_link(&prepared.tmp_path, lock_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&prepared.tmp_path);
+                let lock = Self {
+                    dir: dir.to_path_buf(),
+                    path: lock_path.to_path_buf(),
+                    dev: prepared.dev,
+                    ino: prepared.ino,
+                    token: prepared.token,
+                    _held_file: prepared.file,
+                };
+                if let Err(e) = fsync_dir(dir) {
+                    drop(lock);
+                    return Err(CreateLockErr::Other(e));
+                }
+                Ok(lock)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                drop(prepared.file);
+                let _ = fs::remove_file(&prepared.tmp_path);
+                Err(CreateLockErr::AlreadyExists)
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::Unsupported
+                    || e.kind() == io::ErrorKind::PermissionDenied =>
+            {
+                drop(prepared.file);
+                let _ = fs::remove_file(&prepared.tmp_path);
+                Self::try_create_new_direct(dir, lock_path)
+            }
+            Err(e) => {
+                drop(prepared.file);
+                let _ = fs::remove_file(&prepared.tmp_path);
+                Err(CreateLockErr::Other(WalError::new(
+                    ErrorCode::EIoWrite,
+                    format!("cannot publish lock file '{}': {e}", lock_path.display()),
+                )))
+            }
+        }
+    }
+
+    fn try_create_new_direct(dir: &Path, lock_path: &Path) -> Result<Self, CreateLockErr> {
+        let dir_ino = match verify_real_directory(dir) {
+            Ok(i) => i,
+            Err(e) => return Err(CreateLockErr::Other(e)),
+        };
         let mut file = match OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .open(lock_path)
@@ -963,23 +1492,27 @@ impl WalSetLock {
             }
         };
 
-        let pid = std::process::id();
-        let host = local_lock_hostname().unwrap_or_else(|| "unknown".to_string());
-        let created_utc_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let pid_ns = if cfg!(target_os = "linux") {
-            local_pid_namespace(Path::new("/proc"))
-        } else {
-            None
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(lock_path);
+                return Err(CreateLockErr::Other(WalError::new(
+                    ErrorCode::EIoWrite,
+                    format!("cannot fstat lock file '{}': {e}", lock_path.display()),
+                )));
+            }
+        };
+        #[cfg(unix)]
+        let (dev, ino) = (meta.dev(), meta.ino());
+        #[cfg(not(unix))]
+        let (dev, ino) = {
+            let _ = meta;
+            (0u64, 0u64)
         };
 
-        let mut payload = format!("pid={pid}\nhost={host}\n");
-        if let Some(ns) = pid_ns {
-            payload.push_str(&format!("pid_ns={ns}\n"));
-        }
-        payload.push_str(&format!("created_utc_secs={created_utc_secs}\n"));
+        let token = generate_lock_token(dir_ino, ino);
+        let payload = format_lock_payload(&token);
 
         let res = (|| -> io::Result<()> {
             file.write_all(payload.as_bytes())?;
@@ -987,9 +1520,9 @@ impl WalSetLock {
             file.sync_all()?;
             Ok(())
         })();
-        drop(file);
 
         if let Err(e) = res {
+            drop(file);
             let _ = fs::remove_file(lock_path);
             return Err(CreateLockErr::Other(WalError::new(
                 ErrorCode::EIoWrite,
@@ -997,15 +1530,20 @@ impl WalSetLock {
             )));
         }
 
+        let lock = Self {
+            dir: dir.to_path_buf(),
+            path: lock_path.to_path_buf(),
+            dev,
+            ino,
+            token,
+            _held_file: file,
+        };
         if let Err(e) = fsync_dir(dir) {
-            let _ = fs::remove_file(lock_path);
+            drop(lock);
             return Err(CreateLockErr::Other(e));
         }
 
-        Ok(Self {
-            dir: dir.to_path_buf(),
-            path: lock_path.to_path_buf(),
-        })
+        Ok(lock)
     }
 
     fn format_locked_error(lock_path: &Path) -> WalError {
@@ -1038,8 +1576,10 @@ enum CreateLockErr {
 
 impl Drop for WalSetLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        let _ = fsync_dir(&self.dir);
+        if lock_path_matches_owner(&self.path, self.dev, self.ino, &self.token) {
+            let _ = fs::remove_file(&self.path);
+            let _ = fsync_dir(&self.dir);
+        }
     }
 }
 
@@ -2451,6 +2991,7 @@ pub struct CompactionReport {
     pub next_lsn: u64,
     pub removed_files: Vec<String>,
     pub created_boundary_file: Option<String>,
+    pub quarantined_files: Vec<String>,
 }
 
 pub struct SegmentSet {
@@ -2862,6 +3403,7 @@ impl SegmentSet {
                 next_lsn: self.manifest.next_lsn,
                 removed_files: Vec::new(),
                 created_boundary_file: None,
+                quarantined_files: Vec::new(),
                 plan,
             };
             return Ok((self, report));
@@ -2869,11 +3411,9 @@ impl SegmentSet {
 
         let lock = WalSetLock::acquire(&self.dir, break_stale_lock)?;
 
-        // Re-verify manifest under lock to prevent acting on stale state
+        // Re-verify full manifest equality under lock to prevent acting on stale or restored state
         let on_disk_manifest = load_manifest_from_dir(&self.dir, &self.schema)?;
-        if on_disk_manifest.epoch != self.manifest.epoch
-            || on_disk_manifest.set_id != self.manifest.set_id
-        {
+        if on_disk_manifest != self.manifest {
             return Err(WalError::new(
                 ErrorCode::ESegChangedSinceOpen,
                 format!(
@@ -2888,9 +3428,56 @@ impl SegmentSet {
         let mut obsolete_to_unlink = Vec::new();
         let mut old_boundary_to_unlink: Option<String> = None;
         let mut created_boundary_file: Option<String> = None;
+        let mut quarantined_files = Vec::new();
 
         for (seg_meta, m_entry) in self.segments.iter().zip(on_disk_manifest.segments.iter()) {
             if seg_meta.end_lsn <= compact_before_lsn {
+                // Verify segment identity and preserve any active segment whose on-disk
+                // length exceeds its manifest-committed prefix into `quarantine/` BEFORE
+                // committing the manifest or unlinking the file.
+                let vf = open_verified_regular_file(&seg_meta.path)?;
+                if vf.dev != seg_meta.dev || vf.ino != seg_meta.ino {
+                    return Err(WalError::new(
+                        ErrorCode::ESegChangedSinceOpen,
+                        format!(
+                            "segment '{}' (seq={}) changed identity since open",
+                            seg_meta.filename, seg_meta.seq
+                        ),
+                    ));
+                }
+                match seg_meta.state {
+                    SegmentState::Sealed => {
+                        if vf.len != seg_meta.file_bytes {
+                            return Err(WalError::new(
+                                ErrorCode::ESegChangedSinceOpen,
+                                format!(
+                                    "sealed segment '{}' (seq={}) length {} != opened {}",
+                                    seg_meta.filename, seg_meta.seq, vf.len, seg_meta.file_bytes
+                                ),
+                            ));
+                        }
+                    }
+                    SegmentState::Active => {
+                        if vf.len < seg_meta.file_bytes {
+                            return Err(WalError::new(
+                                ErrorCode::ESegChangedSinceOpen,
+                                format!(
+                                    "active segment '{}' (seq={}) length {} < committed {}",
+                                    seg_meta.filename, seg_meta.seq, vf.len, seg_meta.file_bytes
+                                ),
+                            ));
+                        }
+                        if vf.len > seg_meta.file_bytes {
+                            let preserved_name = format!("{}.dropped-tail", seg_meta.filename);
+                            let qrel = preserve_file_in_quarantine(
+                                &self.dir,
+                                &seg_meta.path,
+                                &preserved_name,
+                            )?;
+                            quarantined_files.push(qrel);
+                        }
+                    }
+                }
                 obsolete_to_unlink.push(seg_meta.filename.clone());
                 continue;
             }
@@ -2913,7 +3500,7 @@ impl SegmentSet {
                 let new_filename = format_segment_filename(allocated_seq, compact_before_lsn)?;
                 let expected_keep = seg_meta.end_lsn - compact_before_lsn;
 
-                let new_entry = rewrite_boundary_segment(
+                let (new_entry, maybe_quarantined) = rewrite_boundary_segment(
                     &self.dir,
                     seg_meta,
                     allocated_seq,
@@ -2924,6 +3511,9 @@ impl SegmentSet {
                     self.mode,
                     self.limits,
                 )?;
+                if let Some(qrel) = maybe_quarantined {
+                    quarantined_files.push(qrel);
+                }
 
                 updated_manifest.next_seq = updated_next_seq;
                 new_entries.push(new_entry);
@@ -2986,6 +3576,7 @@ impl SegmentSet {
             next_lsn: fresh.next_lsn(),
             removed_files,
             created_boundary_file,
+            quarantined_files,
             plan,
         };
         Ok((fresh, report))
@@ -3003,7 +3594,7 @@ fn rewrite_boundary_segment(
     schema: &Schema,
     mode: RecoveryMode,
     limits: StreamingLimits,
-) -> Result<ManifestSegmentEntry, WalError> {
+) -> Result<(ManifestSegmentEntry, Option<String>), WalError> {
     let vf = open_verified_regular_file(&s_old.path)?;
     if vf.dev != s_old.dev || vf.ino != s_old.ino {
         return Err(WalError::new(
@@ -3014,9 +3605,10 @@ fn rewrite_boundary_segment(
             ),
         ));
     }
+    let on_disk_len = vf.len;
     let len_ok = match s_old.state {
-        SegmentState::Sealed => vf.len == s_old.file_bytes,
-        SegmentState::Active => vf.len >= s_old.file_bytes,
+        SegmentState::Sealed => on_disk_len == s_old.file_bytes,
+        SegmentState::Active => on_disk_len >= s_old.file_bytes,
     };
     if !len_ok {
         return Err(WalError::new(
@@ -3065,6 +3657,19 @@ fn rewrite_boundary_segment(
             ),
         ));
     }
+
+    // If the active boundary segment holds bytes beyond its manifest-committed prefix,
+    // preserve the full original file inside `quarantine/` before staging & replacing it.
+    let quarantined = if s_old.state == SegmentState::Active && on_disk_len > s_old.file_bytes {
+        let preserved_name = format!("{}.dropped-tail", s_old.filename);
+        Some(preserve_file_in_quarantine(
+            dir,
+            &s_old.path,
+            &preserved_name,
+        )?)
+    } else {
+        None
+    };
 
     let new_bytes = encoder.finish();
     let (tmp_path, mut tmp_file) = create_unique_temp_file(dir, ".compact-tmp")?;
@@ -3140,15 +3745,18 @@ fn rewrite_boundary_segment(
     }
     fsync_dir(dir)?;
 
-    Ok(ManifestSegmentEntry {
-        seq: allocated_seq,
-        base_lsn: compact_before_lsn,
-        record_count: expected_keep,
-        file_bytes: new_bytes.len() as u64,
-        crc32c: new_crc,
-        state: s_old.state,
-        filename: new_filename.to_string(),
-    })
+    Ok((
+        ManifestSegmentEntry {
+            seq: allocated_seq,
+            base_lsn: compact_before_lsn,
+            record_count: expected_keep,
+            file_bytes: new_bytes.len() as u64,
+            crc32c: new_crc,
+            state: s_old.state,
+            filename: new_filename.to_string(),
+        },
+        quarantined,
+    ))
 }
 
 fn inspect_single_manifested_segment(
@@ -3630,7 +4238,8 @@ mod tests {
     }
 
     #[test]
-    fn stale_lock_guard_refuses_unavailable_procfs_bad_meta_wrong_host_wrong_ns_and_live_pid() {
+    fn stale_lock_guard_refuses_unavailable_procfs_bad_meta_missing_ns_wrong_host_wrong_boot_and_live_pid(
+    ) {
         let dir = make_unit_temp_dir("stale-guard");
         let lock_path = dir.join(LOCK_FILENAME);
         let fake_proc = dir.join("fake_proc");
@@ -3638,57 +4247,136 @@ mod tests {
         fs::create_dir_all(fake_proc.join("4242")).expect("create live fake pid");
 
         // 1. Platform without procfs -> refuse
-        fs::write(&lock_path, "pid=999999\nhost=alpha\ncreated_utc_secs=1\n").unwrap();
-        let e1 = verify_lock_provably_stale(&lock_path, None, Some("alpha"), None)
-            .expect_err("must refuse when procfs is None");
-        assert_eq!(e1.code, ErrorCode::ESegLocked);
-
-        // 2. Procfs path missing /self -> refuse
-        let missing_proc = dir.join("no_proc");
-        let e2 = verify_lock_provably_stale(&lock_path, Some(&missing_proc), Some("alpha"), None)
-            .expect_err("must refuse when procfs/self missing");
-        assert_eq!(e2.code, ErrorCode::ESegLocked);
-
-        // 3. Unparseable / missing host metadata -> refuse
-        fs::write(&lock_path, "pid=999999\ncreated_utc_secs=1\n").unwrap();
-        let e3 = verify_lock_provably_stale(&lock_path, Some(&fake_proc), Some("alpha"), None)
-            .expect_err("must refuse lock without host");
-        assert_eq!(e3.code, ErrorCode::ESegLocked);
-
-        fs::write(&lock_path, "not-valid-lock-data\n").unwrap();
-        let e4 = verify_lock_provably_stale(&lock_path, Some(&fake_proc), Some("alpha"), None)
-            .expect_err("must refuse garbage lock");
-        assert_eq!(e4.code, ErrorCode::ESegLocked);
-
-        // 4. Different hostname -> refuse
-        fs::write(
-            &lock_path,
-            "pid=999999\nhost=other-node\ncreated_utc_secs=1\n",
-        )
-        .unwrap();
-        let e5 = verify_lock_provably_stale(&lock_path, Some(&fake_proc), Some("alpha"), None)
-            .expect_err("must refuse different host");
-        assert_eq!(e5.code, ErrorCode::ESegLocked);
-
-        // 5. Different PID namespace -> refuse
         fs::write(
             &lock_path,
             "pid=999999\nhost=alpha\npid_ns=pid:[111]\ncreated_utc_secs=1\n",
         )
         .unwrap();
+        let e1 =
+            verify_lock_provably_stale(&lock_path, None, Some("alpha"), Some("pid:[111]"), None)
+                .expect_err("must refuse when procfs is None");
+        assert_eq!(e1.code, ErrorCode::ESegLocked);
+
+        // 2. Procfs path missing /self -> refuse
+        let missing_proc = dir.join("no_proc");
+        let e2 = verify_lock_provably_stale(
+            &lock_path,
+            Some(&missing_proc),
+            Some("alpha"),
+            Some("pid:[111]"),
+            None,
+        )
+        .expect_err("must refuse when procfs/self missing");
+        assert_eq!(e2.code, ErrorCode::ESegLocked);
+
+        // 3. Unparseable / missing host / oversized metadata -> refuse
+        fs::write(
+            &lock_path,
+            "pid=999999\npid_ns=pid:[111]\ncreated_utc_secs=1\n",
+        )
+        .unwrap();
+        let e3 = verify_lock_provably_stale(
+            &lock_path,
+            Some(&fake_proc),
+            Some("alpha"),
+            Some("pid:[111]"),
+            None,
+        )
+        .expect_err("must refuse lock without host");
+        assert_eq!(e3.code, ErrorCode::ESegLocked);
+
+        fs::write(&lock_path, "not-valid-lock-data\n").unwrap();
+        let e4 = verify_lock_provably_stale(
+            &lock_path,
+            Some(&fake_proc),
+            Some("alpha"),
+            Some("pid:[111]"),
+            None,
+        )
+        .expect_err("must refuse garbage lock");
+        assert_eq!(e4.code, ErrorCode::ESegLocked);
+
+        fs::write(&lock_path, vec![b'a'; (MAX_LOCK_FILE_BYTES + 1) as usize]).unwrap();
+        let e_big = verify_lock_provably_stale(
+            &lock_path,
+            Some(&fake_proc),
+            Some("alpha"),
+            Some("pid:[111]"),
+            None,
+        )
+        .expect_err("must refuse oversized lock file");
+        assert_eq!(e_big.code, ErrorCode::ESegLocked);
+
+        // 4. Different hostname -> refuse
+        fs::write(
+            &lock_path,
+            "pid=999999\nhost=other-node\npid_ns=pid:[111]\ncreated_utc_secs=1\n",
+        )
+        .unwrap();
+        let e5 = verify_lock_provably_stale(
+            &lock_path,
+            Some(&fake_proc),
+            Some("alpha"),
+            Some("pid:[111]"),
+            None,
+        )
+        .expect_err("must refuse different host");
+        assert_eq!(e5.code, ErrorCode::ESegLocked);
+
+        // 5a. Lock missing pid_ns -> refuse when local pid_ns is readable
+        fs::write(&lock_path, "pid=999999\nhost=alpha\ncreated_utc_secs=1\n").unwrap();
+        let e_no_ns = verify_lock_provably_stale(
+            &lock_path,
+            Some(&fake_proc),
+            Some("alpha"),
+            Some("pid:[111]"),
+            None,
+        )
+        .expect_err("must refuse lock missing pid_ns");
+        assert_eq!(e_no_ns.code, ErrorCode::ESegLocked);
+
+        // 5b. Unreadable local pid_ns -> refuse
+        fs::write(
+            &lock_path,
+            "pid=999999\nhost=alpha\npid_ns=pid:[111]\ncreated_utc_secs=1\n",
+        )
+        .unwrap();
+        let e_no_local_ns =
+            verify_lock_provably_stale(&lock_path, Some(&fake_proc), Some("alpha"), None, None)
+                .expect_err("must refuse when local pid_ns is unreadable");
+        assert_eq!(e_no_local_ns.code, ErrorCode::ESegLocked);
+
+        // 5c. Different PID namespace -> refuse
         let e6 = verify_lock_provably_stale(
             &lock_path,
             Some(&fake_proc),
             Some("alpha"),
             Some("pid:[222]"),
+            None,
         )
         .expect_err("must refuse different pid_ns");
         assert_eq!(e6.code, ErrorCode::ESegLocked);
 
+        // 5d. Different boot_id -> refuse
+        fs::write(
+            &lock_path,
+            "pid=999999\nhost=alpha\npid_ns=pid:[111]\nboot_id=boot-aaa\ncreated_utc_secs=1\n",
+        )
+        .unwrap();
+        let e_boot = verify_lock_provably_stale(
+            &lock_path,
+            Some(&fake_proc),
+            Some("alpha"),
+            Some("pid:[111]"),
+            Some("boot-bbb"),
+        )
+        .expect_err("must refuse different boot_id");
+        assert_eq!(e_boot.code, ErrorCode::ESegLocked);
+
         // 6. Live PID -> refuse
         fs::write(
             &lock_path,
-            "pid=4242\nhost=alpha\npid_ns=pid:[111]\ncreated_utc_secs=1\n",
+            "pid=4242\nhost=alpha\npid_ns=pid:[111]\nboot_id=boot-aaa\ncreated_utc_secs=1\n",
         )
         .unwrap();
         let e7 = verify_lock_provably_stale(
@@ -3696,14 +4384,15 @@ mod tests {
             Some(&fake_proc),
             Some("alpha"),
             Some("pid:[111]"),
+            Some("boot-aaa"),
         )
         .expect_err("must refuse live pid");
         assert_eq!(e7.code, ErrorCode::ESegLocked);
 
-        // 7. Dead PID on same host & same pid_ns with valid procfs -> allowed
+        // 7. Dead PID on same host, same pid_ns, same boot_id with valid procfs -> allowed
         fs::write(
             &lock_path,
-            "pid=999999\nhost=alpha\npid_ns=pid:[111]\ncreated_utc_secs=1\n",
+            "pid=999999\nhost=alpha\npid_ns=pid:[111]\nboot_id=boot-aaa\ncreated_utc_secs=1\n",
         )
         .unwrap();
         let ok = verify_lock_provably_stale(
@@ -3711,11 +4400,155 @@ mod tests {
             Some(&fake_proc),
             Some("alpha"),
             Some("pid:[111]"),
+            Some("boot-aaa"),
         )
-        .expect("dead pid on same host and pid_ns should be provably stale");
+        .expect("dead pid on same host, pid_ns, and boot_id should be provably stale");
         assert_eq!(ok.pid, 999999);
         assert_eq!(ok.host, "alpha");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_lock_break_race_and_drop_ownership_are_mutually_exclusive() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let host = local_lock_hostname().expect("local host");
+        let ns = local_lock_pid_namespace().expect("local pid_ns on Linux");
+        let boot = local_lock_boot_id().expect("local boot_id on Linux");
+        let stale_payload =
+            format!("pid=4194300\nhost={host}\npid_ns={ns}\nboot_id={boot}\ncreated_utc_secs=1\n");
+
+        // Race 1: Breaker B verifies stale lock and pauses BEFORE claiming; Breaker A completes
+        // full break & holds the live lock; Breaker B resumes and MUST fail closed without
+        // touching A's lock file.
+        {
+            let dir = make_unit_temp_dir("race-after-verify");
+            let lock_path = dir.join(LOCK_FILENAME);
+            fs::write(&lock_path, &stale_payload).unwrap();
+
+            let b_verified = Arc::new(Barrier::new(2));
+            let a_acquired = Arc::new(Barrier::new(2));
+
+            let dir_b = dir.clone();
+            let b_verified_c = Arc::clone(&b_verified);
+            let a_acquired_c = Arc::clone(&a_acquired);
+
+            let handle_b = thread::spawn(move || {
+                WalSetLock::acquire_with_hooks(
+                    &dir_b,
+                    true,
+                    || {
+                        b_verified_c.wait();
+                        a_acquired_c.wait();
+                    },
+                    || {},
+                )
+            });
+
+            // Wait until B has verified the stale lock and is paused right before claiming
+            b_verified.wait();
+
+            // A breaks the stale lock and holds it live
+            let lock_a = WalSetLock::acquire(&dir, true).expect("A must acquire stale lock");
+            let sm_a = fs::symlink_metadata(&lock_path).unwrap();
+            #[cfg(unix)]
+            let (dev_a, ino_a) = (sm_a.dev(), sm_a.ino());
+
+            // Release B to resume its break attempt
+            a_acquired.wait();
+            let res_b = handle_b.join().expect("join B");
+            let err_b = match res_b {
+                Ok(_) => panic!("B must fail closed after A replaced the stale lock"),
+                Err(e) => e,
+            };
+            assert_eq!(err_b.code, ErrorCode::ESegLocked);
+
+            // A's lock file must remain completely intact on disk
+            let sm_after = fs::symlink_metadata(&lock_path).expect("A's lock must still exist");
+            #[cfg(unix)]
+            assert_eq!((sm_after.dev(), sm_after.ino()), (dev_a, ino_a));
+
+            drop(lock_a);
+            assert!(
+                !lock_path.exists(),
+                "A's Drop must cleanly remove A's own lock"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Race 2: Breaker B acquires the break claim and pauses BEFORE atomic rename;
+        // Breaker A tries to break concurrently and MUST fail immediately on AlreadyExists.
+        {
+            let dir = make_unit_temp_dir("race-after-claim");
+            let lock_path = dir.join(LOCK_FILENAME);
+            fs::write(&lock_path, &stale_payload).unwrap();
+
+            let b_claimed = Arc::new(Barrier::new(2));
+            let a_attempted = Arc::new(Barrier::new(2));
+
+            let dir_b = dir.clone();
+            let b_claimed_c = Arc::clone(&b_claimed);
+            let a_attempted_c = Arc::clone(&a_attempted);
+
+            let handle_b = thread::spawn(move || {
+                WalSetLock::acquire_with_hooks(
+                    &dir_b,
+                    true,
+                    || {},
+                    || {
+                        b_claimed_c.wait();
+                        a_attempted_c.wait();
+                    },
+                )
+            });
+
+            b_claimed.wait();
+            let err_a = match WalSetLock::acquire(&dir, true) {
+                Ok(_) => panic!("A must fail closed while B holds the break claim"),
+                Err(e) => e,
+            };
+            assert_eq!(err_a.code, ErrorCode::ESegLocked);
+            a_attempted.wait();
+
+            let lock_b = handle_b
+                .join()
+                .expect("join B")
+                .expect("B must succeed after holding the break claim");
+            assert!(lock_path.exists());
+            drop(lock_b);
+            assert!(!lock_path.exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Ownership-verified Drop: if `.walset.lock` is replaced by another lock instance,
+        // dropping the earlier lock MUST leave the newer lock intact.
+        {
+            let dir = make_unit_temp_dir("drop-ownership");
+            let lock_path = dir.join(LOCK_FILENAME);
+
+            let lock_old = WalSetLock::acquire(&dir, false).expect("acquire old lock");
+            // Simulate operator removing old lock file while old holder is still alive
+            fs::remove_file(&lock_path).unwrap();
+            let lock_new = WalSetLock::acquire(&dir, false).expect("acquire new lock");
+            let sm_new = fs::symlink_metadata(&lock_path).unwrap();
+            #[cfg(unix)]
+            let (dev_new, ino_new) = (sm_new.dev(), sm_new.ino());
+            let text_new = fs::read_to_string(&lock_path).unwrap();
+
+            // Dropping old lock MUST NOT delete new lock!
+            drop(lock_old);
+            let sm_still = fs::symlink_metadata(&lock_path)
+                .expect("old lock Drop must NOT unlink a lock it does not own");
+            #[cfg(unix)]
+            assert_eq!((sm_still.dev(), sm_still.ino()), (dev_new, ino_new));
+            assert_eq!(fs::read_to_string(&lock_path).unwrap(), text_new);
+
+            // Dropping new lock DOES remove its own lock
+            drop(lock_new);
+            assert!(!lock_path.exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -3,17 +3,19 @@
 mod common;
 
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};
 
 use common::{
-    bin_path, hex_to_bytes, load_fixtures, parse_json, run_cli, test_crc32c_bitwise, test_mask_crc,
-    TempDir,
+    bin_path, hex_to_bytes, load_fixtures, parse_json, run_cli, run_cli_under_vsz_cap,
+    test_crc32c_bitwise, test_mask_crc, TempDir,
 };
 use wal_frame_compiler::codec::{encode_logical_record, FieldValue, RecordInput};
-use wal_frame_compiler::diagnostics::encode_sarif_artifact_uri;
+use wal_frame_compiler::diagnostics::{encode_sarif_artifact_uri, MAX_SARIF_INSPECT_FINDINGS};
 use wal_frame_compiler::schema::parse_and_validate_schema;
 use wal_frame_compiler::segment_set::{
-    local_lock_hostname, RotationPolicy, SegmentedWalWriter, WriterOpenOptions, LOCK_FILENAME,
+    local_lock_boot_id, local_lock_hostname, local_lock_pid_namespace, RotationPolicy,
+    SegmentedWalWriter, WriterOpenOptions, LOCK_FILENAME,
 };
 
 fn fixture_schema(id: &str) -> String {
@@ -688,9 +690,11 @@ fn segments_inspect_seek_atomic_and_compact_dry_run_default() {
 
     // 4. segments compact --apply with stale dead-PID lock + --break-stale-lock
     let host = local_lock_hostname().expect("local host");
+    let ns = local_lock_pid_namespace().expect("local pid_ns");
+    let boot = local_lock_boot_id().expect("local boot_id");
     fs::write(
         wal_dir.join(LOCK_FILENAME),
-        format!("pid=4194300\nhost={host}\ncreated_utc_secs=1\n"),
+        format!("pid=4194300\nhost={host}\npid_ns={ns}\nboot_id={boot}\ncreated_utc_secs=1\n"),
     )
     .unwrap();
     let r_apply = run_cli(
@@ -773,5 +777,97 @@ fn segments_inspect_seek_atomic_and_compact_dry_run_default() {
         r_bad_seek.stdout.is_empty(),
         "segments seek must emit 0 stdout bytes on damaged segment, got: {}",
         r_bad_seek.stdout_str()
+    );
+}
+
+#[test]
+fn inspect_sarif_crafted_64mib_bounded_memory_under_1gib_vsz_cap() {
+    // Hostile 64 MiB input at block_size = 32:
+    // Every 32-byte block holds four 7-byte zero-length FULL headers with CRC 0
+    // (E_FRAME_CRC_MISMATCH) plus a 4-byte non-zero trailer 0xFF..0xFF
+    // (E_FRAME_NONZERO_TRAILER) = 5 findings per block * 2,097,152 blocks = 10,485,760 findings.
+    let tmp = TempDir::new("sarif-64mib-vsz");
+    let wal_path = tmp.path().join("hostile_64mib.wal");
+
+    let mut block = [0u8; 32];
+    for slot in 0..4usize {
+        block[slot * 7 + 6] = 1; // FULL, length=0, stored_crc=0 (invalid masked CRC)
+    }
+    block[28..32].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+
+    let mut chunk = Vec::with_capacity(65_536);
+    for _ in 0..(65_536 / 32) {
+        chunk.extend_from_slice(&block);
+    }
+    {
+        let file = fs::File::create(&wal_path).expect("create 64 MiB hostile file");
+        let mut w = BufWriter::with_capacity(262_144, file);
+        for _ in 0..1_024 {
+            w.write_all(&chunk).expect("write 64 KiB chunk");
+        }
+        w.flush().expect("flush hostile 64 MiB file");
+    }
+    assert_eq!(fs::metadata(&wal_path).unwrap().len(), 67_108_864);
+
+    // Must complete cleanly under a 1 GiB virtual-memory cap (ulimit -v 1048576)
+    let r = run_cli_under_vsz_cap(
+        1_048_576,
+        &[
+            "inspect",
+            "--input",
+            wal_path.to_str().unwrap(),
+            "--block-size",
+            "32",
+            "--format",
+            "sarif",
+        ],
+        None,
+        &[],
+    );
+    assert_eq!(
+        r.exit_code,
+        Some(0),
+        "inspect --format sarif must stay well within 1 GiB VSZ cap on 64 MiB hostile input; stderr={}",
+        r.stderr_str()
+    );
+
+    let sarif = r.stdout_json();
+    assert_eq!(sarif.req("version").as_str(), "2.1.0");
+    let run = &sarif.req("runs").as_arr()[0];
+    let results = run.req("results").as_arr();
+    assert_eq!(results.len(), MAX_SARIF_INSPECT_FINDINGS);
+
+    let rule_ids: Vec<&str> = run
+        .req("tool")
+        .req("driver")
+        .req("rules")
+        .as_arr()
+        .iter()
+        .map(|r| r.req("id").as_str())
+        .collect();
+    assert_eq!(
+        rule_ids,
+        vec!["E_FRAME_CRC_MISMATCH", "E_FRAME_NONZERO_TRAILER"]
+    );
+
+    let props = run.req("properties");
+    assert!(props.req("truncated").as_bool());
+    assert_eq!(
+        props.req("max_findings").as_usize(),
+        MAX_SARIF_INSPECT_FINDINGS
+    );
+    let expected_total: usize = (67_108_864 / 32) * 5;
+    assert_eq!(props.req("total_findings").as_usize(), expected_total);
+    assert_eq!(
+        props.req("omitted_findings").as_usize(),
+        expected_total - MAX_SARIF_INSPECT_FINDINGS
+    );
+
+    let notif = &run.req("invocations").as_arr()[0]
+        .req("toolExecutionNotifications")
+        .as_arr()[0];
+    assert_eq!(
+        notif.req("descriptor").req("id").as_str(),
+        "SARIF_FINDINGS_TRUNCATED"
     );
 }

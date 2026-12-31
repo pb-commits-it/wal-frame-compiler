@@ -19,6 +19,9 @@ use crate::streaming::{
 pub const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 pub const SARIF_VERSION: &str = "2.1.0";
 pub const MAX_DIFF_ENTRIES: usize = 1_024;
+/// Hard cap on retained findings emitted by `write_inspect_sarif` so hostile
+/// 64 MiB inputs stay strictly bounded in memory and SARIF output size.
+pub const MAX_SARIF_INSPECT_FINDINGS: usize = 4_096;
 
 fn io_write_err(e: std::io::Error) -> WalError {
     WalError::new(ErrorCode::EIoWrite, format!("write error: {e}"))
@@ -143,9 +146,28 @@ fn rule_description(rule_id: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SarifTruncation {
+    max_findings: usize,
+    total_findings: usize,
+    omitted_findings: usize,
+}
+
 fn write_sarif_document<W: Write>(w: &mut W, findings: &[SarifFinding]) -> Result<(), WalError> {
-    // Lexicographically sorted deduplicated rules table
+    write_sarif_document_with_meta(w, findings, &BTreeMap::new(), None)
+}
+
+fn write_sarif_document_with_meta<W: Write>(
+    w: &mut W,
+    findings: &[SarifFinding],
+    extra_rules: &BTreeMap<&'static str, &'static str>,
+    truncation: Option<SarifTruncation>,
+) -> Result<(), WalError> {
+    // Lexicographically sorted deduplicated rules table across all observed findings
     let mut rules: BTreeMap<&str, &str> = BTreeMap::new();
+    for (&rule_id, &desc) in extra_rules {
+        rules.entry(rule_id).or_insert(desc);
+    }
     for f in findings {
         rules
             .entry(f.rule_id.as_str())
@@ -236,12 +258,33 @@ fn write_sarif_document<W: Write>(w: &mut W, findings: &[SarifFinding]) -> Resul
         w.write_all(b"}}").map_err(io_write_err)?;
     }
 
-    w.write_all(b"]}]}\n").map_err(io_write_err)
+    w.write_all(b"]").map_err(io_write_err)?;
+    if let Some(t) = truncation {
+        if t.omitted_findings > 0 {
+            let notice = format!(
+                "SARIF findings capped at {}; omitted {} additional findings (total {})",
+                t.max_findings, t.omitted_findings, t.total_findings
+            );
+            w.write_all(b",\"invocations\":[{\"executionSuccessful\":true,\"toolExecutionNotifications\":[{\"descriptor\":{\"id\":\"SARIF_FINDINGS_TRUNCATED\"},\"level\":\"warning\",\"message\":{\"text\":")
+                .map_err(io_write_err)?;
+            write_json_str(w, &notice)?;
+            w.write_all(b"}}]}]").map_err(io_write_err)?;
+            write!(
+                w,
+                ",\"properties\":{{\"truncated\":true,\"max_findings\":{},\"total_findings\":{},\"omitted_findings\":{}}}",
+                t.max_findings, t.total_findings, t.omitted_findings
+            )
+            .map_err(io_write_err)?;
+        }
+    }
+    w.write_all(b"}]}\n").map_err(io_write_err)
 }
 
 /// Streams physical block inspection via [`FrameStreamReader`] and emits
-/// deterministic SARIF 2.1.0 findings for any CRC mismatches, non-zero trailers,
-/// truncations, or framing anomalies.
+/// deterministic SARIF 2.1.0 findings capped at [`MAX_SARIF_INSPECT_FINDINGS`],
+/// keeping memory strictly bounded even on hostile 64 MiB inputs while reporting
+/// exact `total_findings` and `omitted_findings` in `run.properties` and
+/// `run.invocations` when truncated.
 pub fn write_inspect_sarif<W: Write, R: Read>(
     w: &mut W,
     reader: R,
@@ -249,9 +292,31 @@ pub fn write_inspect_sarif<W: Write, R: Read>(
     max_segment_bytes: usize,
     artifact_path: &str,
 ) -> Result<(), WalError> {
+    write_inspect_sarif_with_limit(
+        w,
+        reader,
+        block_size,
+        max_segment_bytes,
+        artifact_path,
+        MAX_SARIF_INSPECT_FINDINGS,
+    )
+}
+
+/// Streams physical block inspection via [`FrameStreamReader`] with an explicit
+/// finding cap `max_findings`.
+pub fn write_inspect_sarif_with_limit<W: Write, R: Read>(
+    w: &mut W,
+    reader: R,
+    block_size: usize,
+    max_segment_bytes: usize,
+    artifact_path: &str,
+    max_findings: usize,
+) -> Result<(), WalError> {
     let uri = encode_sarif_artifact_uri(artifact_path);
     let mut frames = FrameStreamReader::new(reader, block_size, max_segment_bytes)?;
-    let mut findings = Vec::new();
+    let mut findings: Vec<SarifFinding> = Vec::new();
+    let mut seen_rules: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    let mut total_findings: usize = 0;
 
     while let Some(frame) = frames.next_frame()? {
         match frame {
@@ -268,24 +333,30 @@ pub fn write_inspect_sarif<W: Write, R: Read>(
             } => {
                 if !crc_ok {
                     let rule_id = ErrorCode::EFrameCrcMismatch.as_str();
-                    findings.push(SarifFinding {
-                        rule_id: rule_id.to_string(),
-                        rule_short_desc: rule_description(rule_id).to_string(),
-                        level: "error",
-                        message: format!(
-                            "CRC32C mismatch: stored 0x{stored_masked_crc:08x} != computed 0x{computed_masked_crc:08x} (raw 0x{computed_raw_crc:08x})"
-                        ),
-                        artifact_uri: uri.clone(),
-                        byte_offset: offset,
-                        byte_length: HEADER_SIZE + length,
-                        block: Some(block),
-                        block_offset: Some(block_offset),
-                        classification: None,
-                        stored_masked_crc: Some(stored_masked_crc),
-                        expected_masked_crc: Some(computed_masked_crc),
-                        expected_raw_crc: Some(computed_raw_crc),
-                        segment_seq: None,
-                    });
+                    total_findings = total_findings.saturating_add(1);
+                    seen_rules
+                        .entry(rule_id)
+                        .or_insert_with(|| rule_description(rule_id));
+                    if findings.len() < max_findings {
+                        findings.push(SarifFinding {
+                            rule_id: rule_id.to_string(),
+                            rule_short_desc: rule_description(rule_id).to_string(),
+                            level: "error",
+                            message: format!(
+                                "CRC32C mismatch: stored 0x{stored_masked_crc:08x} != computed 0x{computed_masked_crc:08x} (raw 0x{computed_raw_crc:08x})"
+                            ),
+                            artifact_uri: uri.clone(),
+                            byte_offset: offset,
+                            byte_length: HEADER_SIZE + length,
+                            block: Some(block),
+                            block_offset: Some(block_offset),
+                            classification: None,
+                            stored_masked_crc: Some(stored_masked_crc),
+                            expected_masked_crc: Some(computed_masked_crc),
+                            expected_raw_crc: Some(computed_raw_crc),
+                            segment_seq: None,
+                        });
+                    }
                 }
             }
             BorrowedFrame::Trailer {
@@ -299,32 +370,76 @@ pub fn write_inspect_sarif<W: Write, R: Read>(
             } => {
                 if !all_zero {
                     let rule_id = ErrorCode::EFrameNonzeroTrailer.as_str();
-                    findings.push(SarifFinding {
-                        rule_id: rule_id.to_string(),
-                        rule_short_desc: rule_description(rule_id).to_string(),
-                        level: "error",
-                        message: format!("non-zero byte in {length}-byte block trailer"),
-                        artifact_uri: uri.clone(),
-                        byte_offset: offset,
-                        byte_length: length,
-                        block: Some(block),
-                        block_offset: Some(block_offset),
-                        classification: None,
-                        stored_masked_crc: None,
-                        expected_masked_crc: None,
-                        expected_raw_crc: None,
-                        segment_seq: None,
-                    });
+                    total_findings = total_findings.saturating_add(1);
+                    seen_rules
+                        .entry(rule_id)
+                        .or_insert_with(|| rule_description(rule_id));
+                    if findings.len() < max_findings {
+                        findings.push(SarifFinding {
+                            rule_id: rule_id.to_string(),
+                            rule_short_desc: rule_description(rule_id).to_string(),
+                            level: "error",
+                            message: format!("non-zero byte in {length}-byte block trailer"),
+                            artifact_uri: uri.clone(),
+                            byte_offset: offset,
+                            byte_length: length,
+                            block: Some(block),
+                            block_offset: Some(block_offset),
+                            classification: None,
+                            stored_masked_crc: None,
+                            expected_masked_crc: None,
+                            expected_raw_crc: None,
+                            segment_seq: None,
+                        });
+                    }
                 } else if partial_eof {
                     let rule_id = ErrorCode::TornPartialTrailerEof.as_str();
+                    total_findings = total_findings.saturating_add(1);
+                    seen_rules
+                        .entry(rule_id)
+                        .or_insert_with(|| rule_description(rule_id));
+                    if findings.len() < max_findings {
+                        findings.push(SarifFinding {
+                            rule_id: rule_id.to_string(),
+                            rule_short_desc: rule_description(rule_id).to_string(),
+                            level: "warning",
+                            message: format!("partial zero trailer at EOF ({length} bytes)"),
+                            artifact_uri: uri.clone(),
+                            byte_offset: offset,
+                            byte_length: length,
+                            block: Some(block),
+                            block_offset: Some(block_offset),
+                            classification: None,
+                            stored_masked_crc: None,
+                            expected_masked_crc: None,
+                            expected_raw_crc: None,
+                            segment_seq: None,
+                        });
+                    }
+                }
+            }
+            BorrowedFrame::TruncatedHeader {
+                offset,
+                block,
+                block_offset,
+                available_bytes,
+            } => {
+                let rule_id = ErrorCode::TornHeaderEof.as_str();
+                total_findings = total_findings.saturating_add(1);
+                seen_rules
+                    .entry(rule_id)
+                    .or_insert_with(|| rule_description(rule_id));
+                if findings.len() < max_findings {
                     findings.push(SarifFinding {
                         rule_id: rule_id.to_string(),
                         rule_short_desc: rule_description(rule_id).to_string(),
                         level: "warning",
-                        message: format!("partial zero trailer at EOF ({length} bytes)"),
+                        message: format!(
+                            "truncated fragment header at EOF ({available_bytes} of 7 bytes)"
+                        ),
                         artifact_uri: uri.clone(),
                         byte_offset: offset,
-                        byte_length: length,
+                        byte_length: available_bytes,
                         block: Some(block),
                         block_offset: Some(block_offset),
                         classification: None,
@@ -335,32 +450,6 @@ pub fn write_inspect_sarif<W: Write, R: Read>(
                     });
                 }
             }
-            BorrowedFrame::TruncatedHeader {
-                offset,
-                block,
-                block_offset,
-                available_bytes,
-            } => {
-                let rule_id = ErrorCode::TornHeaderEof.as_str();
-                findings.push(SarifFinding {
-                    rule_id: rule_id.to_string(),
-                    rule_short_desc: rule_description(rule_id).to_string(),
-                    level: "warning",
-                    message: format!(
-                        "truncated fragment header at EOF ({available_bytes} of 7 bytes)"
-                    ),
-                    artifact_uri: uri.clone(),
-                    byte_offset: offset,
-                    byte_length: available_bytes,
-                    block: Some(block),
-                    block_offset: Some(block_offset),
-                    classification: None,
-                    stored_masked_crc: None,
-                    expected_masked_crc: None,
-                    expected_raw_crc: None,
-                    segment_seq: None,
-                });
-            }
             BorrowedFrame::TruncatedPayload {
                 offset,
                 block,
@@ -370,24 +459,30 @@ pub fn write_inspect_sarif<W: Write, R: Read>(
                 ..
             } => {
                 let rule_id = ErrorCode::TornPayloadEof.as_str();
-                findings.push(SarifFinding {
-                    rule_id: rule_id.to_string(),
-                    rule_short_desc: rule_description(rule_id).to_string(),
-                    level: "warning",
-                    message: format!(
-                        "truncated fragment payload at EOF (declared {declared_length} B, available {available_bytes} B)"
-                    ),
-                    artifact_uri: uri.clone(),
-                    byte_offset: offset,
-                    byte_length: HEADER_SIZE + available_bytes,
-                    block: Some(block),
-                    block_offset: Some(block_offset),
-                    classification: None,
-                    stored_masked_crc: None,
-                    expected_masked_crc: None,
-                    expected_raw_crc: None,
-                    segment_seq: None,
-                });
+                total_findings = total_findings.saturating_add(1);
+                seen_rules
+                    .entry(rule_id)
+                    .or_insert_with(|| rule_description(rule_id));
+                if findings.len() < max_findings {
+                    findings.push(SarifFinding {
+                        rule_id: rule_id.to_string(),
+                        rule_short_desc: rule_description(rule_id).to_string(),
+                        level: "warning",
+                        message: format!(
+                            "truncated fragment payload at EOF (declared {declared_length} B, available {available_bytes} B)"
+                        ),
+                        artifact_uri: uri.clone(),
+                        byte_offset: offset,
+                        byte_length: HEADER_SIZE + available_bytes,
+                        block: Some(block),
+                        block_offset: Some(block_offset),
+                        classification: None,
+                        stored_masked_crc: None,
+                        expected_masked_crc: None,
+                        expected_raw_crc: None,
+                        segment_seq: None,
+                    });
+                }
             }
             BorrowedFrame::Anomaly {
                 kind,
@@ -398,54 +493,72 @@ pub fn write_inspect_sarif<W: Write, R: Read>(
                 length,
                 all_zero_rest_of_block,
             } => {
-                let (rule_id, level, msg) = match kind {
+                let (rule_id, level) = match kind {
                     AnomalyKind::ZeroType => {
                         if all_zero_rest_of_block == Some(true) && length == 0 {
-                            (
-                                ErrorCode::TornZeroTailEof.as_str(),
-                                "note",
-                                "all-zero region encountered in block".to_string(),
-                            )
+                            (ErrorCode::TornZeroTailEof.as_str(), "note")
                         } else {
-                            (
-                                ErrorCode::EFrameZeroType.as_str(),
-                                "error",
-                                format!("invalid ZERO fragment anomaly (length={length})"),
-                            )
+                            (ErrorCode::EFrameZeroType.as_str(), "error")
                         }
                     }
-                    AnomalyKind::UnknownType => (
-                        ErrorCode::EFrameUnknownType.as_str(),
-                        "error",
-                        format!("unsupported fragment type 0x{raw_type:02x}"),
-                    ),
-                    AnomalyKind::LengthExceedsBlock => (
-                        ErrorCode::EFrameLengthExceedsBlock.as_str(),
-                        "error",
-                        format!("fragment length {length} exceeds remaining block capacity"),
-                    ),
+                    AnomalyKind::UnknownType => (ErrorCode::EFrameUnknownType.as_str(), "error"),
+                    AnomalyKind::LengthExceedsBlock => {
+                        (ErrorCode::EFrameLengthExceedsBlock.as_str(), "error")
+                    }
                 };
-                findings.push(SarifFinding {
-                    rule_id: rule_id.to_string(),
-                    rule_short_desc: rule_description(rule_id).to_string(),
-                    level,
-                    message: msg,
-                    artifact_uri: uri.clone(),
-                    byte_offset: offset,
-                    byte_length: HEADER_SIZE,
-                    block: Some(block),
-                    block_offset: Some(block_offset),
-                    classification: None,
-                    stored_masked_crc: None,
-                    expected_masked_crc: None,
-                    expected_raw_crc: None,
-                    segment_seq: None,
-                });
+                total_findings = total_findings.saturating_add(1);
+                seen_rules
+                    .entry(rule_id)
+                    .or_insert_with(|| rule_description(rule_id));
+                if findings.len() < max_findings {
+                    let msg = match kind {
+                        AnomalyKind::ZeroType => {
+                            if all_zero_rest_of_block == Some(true) && length == 0 {
+                                "all-zero region encountered in block".to_string()
+                            } else {
+                                format!("invalid ZERO fragment anomaly (length={length})")
+                            }
+                        }
+                        AnomalyKind::UnknownType => {
+                            format!("unsupported fragment type 0x{raw_type:02x}")
+                        }
+                        AnomalyKind::LengthExceedsBlock => {
+                            format!("fragment length {length} exceeds remaining block capacity")
+                        }
+                    };
+                    findings.push(SarifFinding {
+                        rule_id: rule_id.to_string(),
+                        rule_short_desc: rule_description(rule_id).to_string(),
+                        level,
+                        message: msg,
+                        artifact_uri: uri.clone(),
+                        byte_offset: offset,
+                        byte_length: HEADER_SIZE,
+                        block: Some(block),
+                        block_offset: Some(block_offset),
+                        classification: None,
+                        stored_masked_crc: None,
+                        expected_masked_crc: None,
+                        expected_raw_crc: None,
+                        segment_seq: None,
+                    });
+                }
             }
         }
     }
 
-    write_sarif_document(w, &findings)
+    let omitted = total_findings.saturating_sub(findings.len());
+    let truncation = if omitted > 0 {
+        Some(SarifTruncation {
+            max_findings,
+            total_findings,
+            omitted_findings: omitted,
+        })
+    } else {
+        None
+    };
+
+    write_sarif_document_with_meta(w, &findings, &seen_rules, truncation)
 }
 
 pub fn write_recovery_sarif<W: Write>(
@@ -1296,7 +1409,17 @@ pub fn write_diff_report_sarif<W: Write>(
         });
     }
 
-    write_sarif_document(w, &findings)
+    let truncation = if report.truncated_differences > 0 {
+        Some(SarifTruncation {
+            max_findings: MAX_DIFF_ENTRIES,
+            total_findings: report.total_differences,
+            omitted_findings: report.truncated_differences,
+        })
+    } else {
+        None
+    };
+
+    write_sarif_document_with_meta(w, &findings, &BTreeMap::new(), truncation)
 }
 
 // =========================================================================
@@ -1491,6 +1614,14 @@ pub fn write_compaction_report_json<W: Write>(
     }
     w.write_all(b",\"removed_files\":[").map_err(io_write_err)?;
     for (idx, name) in report.removed_files.iter().enumerate() {
+        if idx > 0 {
+            w.write_all(b",").map_err(io_write_err)?;
+        }
+        write_json_str(w, name)?;
+    }
+    w.write_all(b"],\"quarantined_files\":[")
+        .map_err(io_write_err)?;
+    for (idx, name) in report.quarantined_files.iter().enumerate() {
         if idx > 0 {
             w.write_all(b",").map_err(io_write_err)?;
         }

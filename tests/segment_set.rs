@@ -10,13 +10,13 @@ use wal_frame_compiler::codec::{encode_logical_record, FieldValue, RecordInput};
 use wal_frame_compiler::crc32c::crc32c;
 use wal_frame_compiler::error::ErrorCode;
 use wal_frame_compiler::framing::WalEncoder;
-use wal_frame_compiler::recovery::RecoveryMode;
+use wal_frame_compiler::recovery::{recover_segment, RecoveryClassification, RecoveryMode};
 use wal_frame_compiler::schema::{parse_and_validate_schema, Schema};
 use wal_frame_compiler::segment_set::{
-    format_segment_filename, local_lock_hostname, parse_and_validate_manifest,
-    parse_segment_filename, CompactionMode, ManifestSegmentEntry, RotationPolicy, SegmentSet,
-    SegmentState, SegmentedWalWriter, WalSetManifest, WriterOpenOptions, DEFAULT_INDEX_STRIDE,
-    LOCK_FILENAME, MANIFEST_FILENAME, QUARANTINE_DIRNAME,
+    format_segment_filename, local_lock_boot_id, local_lock_hostname, local_lock_pid_namespace,
+    parse_and_validate_manifest, parse_segment_filename, CompactionMode, ManifestSegmentEntry,
+    RotationPolicy, SegmentSet, SegmentState, SegmentedWalWriter, WalSetManifest,
+    WriterOpenOptions, DEFAULT_INDEX_STRIDE, LOCK_FILENAME, MANIFEST_FILENAME, QUARANTINE_DIRNAME,
 };
 use wal_frame_compiler::streaming::StreamingLimits;
 
@@ -217,12 +217,38 @@ fn rotation_reopen_distinct_set_ids_and_lock_exclusivity_with_stale_recovery() {
     };
     assert_eq!(err_corrupt_lock.code, ErrorCode::ESegLocked);
 
-    // 5c. Dead PID on local host: default open fails closed; break_stale_lock=true recovers!
+    // 5c. Lock missing pid_ns on Linux MUST be refused even with break_stale_lock=true
     fs::write(
         &lock_path,
         format!("pid=4194300\nhost={local_host}\ncreated_utc_secs=100\n"),
     )
-    .expect("write dead-pid local lock");
+    .expect("write dead-pid lock without pid_ns");
+
+    let err_missing_ns = match SegmentedWalWriter::open(
+        tmp_a.path(),
+        schema.clone(),
+        policy,
+        WriterOpenOptions {
+            set_id: None,
+            break_stale_lock: true,
+        },
+    ) {
+        Ok(_) => panic!("lock missing pid_ns must be refused on Linux"),
+        Err(e) => e,
+    };
+    assert_eq!(err_missing_ns.code, ErrorCode::ESegLocked);
+
+    // 5d. Dead PID on local host with matching pid_ns and boot_id: default open fails closed;
+    //     break_stale_lock=true recovers cleanly!
+    let local_ns = local_lock_pid_namespace().expect("local pid_ns available on Linux");
+    let local_boot = local_lock_boot_id().expect("local boot_id available on Linux");
+    fs::write(
+        &lock_path,
+        format!(
+            "pid=4194300\nhost={local_host}\npid_ns={local_ns}\nboot_id={local_boot}\ncreated_utc_secs=100\n"
+        ),
+    )
+    .expect("write dead-pid local lock with pid_ns and boot_id");
 
     let err_default = match SegmentedWalWriter::open(
         tmp_a.path(),
@@ -244,7 +270,7 @@ fn rotation_reopen_distinct_set_ids_and_lock_exclusivity_with_stale_recovery() {
             break_stale_lock: true,
         },
     )
-    .expect("break_stale_lock succeeds on dead local PID");
+    .expect("break_stale_lock succeeds on dead local PID with matching pid_ns and boot_id");
     let r14 = recovered_writer
         .append(&commit_rec(14, true))
         .expect("append 14");
@@ -847,9 +873,11 @@ fn compaction_all_five_crash_states_and_missing_manifest_fail_closed() {
         fs::write(tmp.path().join(".compact-tmp.99999.1"), b"partial").unwrap();
         fs::write(tmp.path().join(".manifest-tmp.99999.2"), b"partial").unwrap();
         let host = local_lock_hostname().expect("local hostname");
+        let ns = local_lock_pid_namespace().expect("local pid_ns");
+        let boot = local_lock_boot_id().expect("local boot_id");
         fs::write(
             tmp.path().join(LOCK_FILENAME),
-            format!("pid=4194300\nhost={host}\ncreated_utc_secs=1\n"),
+            format!("pid=4194300\nhost={host}\npid_ns={ns}\nboot_id={boot}\ncreated_utc_secs=1\n"),
         )
         .unwrap();
 
@@ -1390,4 +1418,212 @@ fn manifested_sealed_segment_catches_all_five_tamper_classes_and_symlinks() {
 
     // Verify crc32c helper imported cleanly
     assert_eq!(crc32c(b""), 0);
+}
+
+#[test]
+fn concurrent_stale_lock_breakers_are_mutually_exclusive_and_lose_zero_records() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let schema = kv_schema();
+    let policy = RotationPolicy {
+        max_segment_bytes: 512,
+        max_records_per_segment: 64,
+    };
+    let tmp = TempDir::new("concurrent-stale-breakers");
+    let host = local_lock_hostname().expect("local host");
+    let ns = local_lock_pid_namespace().expect("local pid_ns");
+    let boot = local_lock_boot_id().expect("local boot_id");
+    let stale_payload =
+        format!("pid=4194300\nhost={host}\npid_ns={ns}\nboot_id={boot}\ncreated_utc_secs=1\n");
+
+    // Seed initial committed record at LSN 1
+    let mut seed_w = SegmentedWalWriter::open(
+        tmp.path(),
+        schema.clone(),
+        policy,
+        WriterOpenOptions::default(),
+    )
+    .expect("seed open");
+    seed_w.append(&commit_rec(1, true)).expect("seed append");
+    seed_w.finish().expect("seed finish");
+
+    let mut acknowledged: Vec<(u64, u64)> = vec![(1, 1)];
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 12;
+
+    for round in 0..ROUNDS {
+        fs::write(tmp.path().join(LOCK_FILENAME), &stale_payload).expect("plant stale lock");
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let dir = tmp.path().to_path_buf();
+            let sch = schema.clone();
+            let b = Arc::clone(&barrier);
+            let tx_id = ((round as u64 + 1) * 1000) + tid as u64;
+            handles.push(thread::spawn(move || {
+                b.wait();
+                match SegmentedWalWriter::open(
+                    &dir,
+                    sch,
+                    policy,
+                    WriterOpenOptions {
+                        set_id: None,
+                        break_stale_lock: true,
+                    },
+                ) {
+                    Ok(mut w) => {
+                        let receipt = w.append(&commit_rec(tx_id, true)).expect("append");
+                        w.sync().expect("sync");
+                        let _ = w.finish().expect("finish");
+                        Ok((receipt.lsn, tx_id))
+                    }
+                    Err(e) => Err(e),
+                }
+            }));
+        }
+
+        let mut winners = Vec::new();
+        for h in handles {
+            match h.join().expect("join breaker thread") {
+                Ok(pair) => winners.push(pair),
+                Err(e) => assert_eq!(
+                    e.code,
+                    ErrorCode::ESegLocked,
+                    "losing breaker must fail closed with E_SEG_LOCKED, got {e}"
+                ),
+            }
+        }
+        assert_eq!(
+            winners.len(),
+            1,
+            "round {round}: exactly one concurrent stale-lock breaker may succeed, got {winners:?}"
+        );
+        acknowledged.push(winners[0]);
+        assert!(
+            !tmp.path().join(LOCK_FILENAME).exists(),
+            "round {round}: no lock file may remain after winner finishes"
+        );
+    }
+
+    let set = SegmentSet::open(
+        tmp.path(),
+        &schema,
+        RecoveryMode::Strict,
+        StreamingLimits::for_schema(&schema),
+        4,
+    )
+    .expect("final SegmentSet::open");
+    let recs: Vec<_> = set
+        .seek_lsn(1)
+        .expect("seek 1")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("stream all");
+    assert_eq!(recs.len(), acknowledged.len());
+    for (rec, &(want_lsn, want_tx)) in recs.iter().zip(acknowledged.iter()) {
+        assert_eq!(rec.lsn, want_lsn);
+        assert_eq!(rec.record.fields[0].1, FieldValue::U64(want_tx));
+    }
+}
+
+#[test]
+fn live_compaction_preserves_overlong_active_segment_in_quarantine_both_modes() {
+    let schema = kv_schema();
+    let policy = RotationPolicy {
+        max_segment_bytes: 512,
+        max_records_per_segment: 20,
+    };
+
+    for (label, compact_before, mode) in [
+        ("full-segments", 4u64, CompactionMode::FullSegmentsOnly),
+        ("rewrite-boundary", 2u64, CompactionMode::RewriteBoundary),
+    ] {
+        let tmp = TempDir::new(&format!("compact-quarantine-{label}"));
+        let manifest_path = tmp.path().join(MANIFEST_FILENAME);
+
+        // 1. Append 3 records, sync(), and save a backup copy of MANIFEST.walset
+        let mut w = SegmentedWalWriter::open(
+            tmp.path(),
+            schema.clone(),
+            policy,
+            WriterOpenOptions::default(),
+        )
+        .expect("open writer");
+        for i in 1u64..=3 {
+            w.append(&commit_rec(i * 10, true)).expect("append 1..=3");
+        }
+        w.sync().expect("sync 3 records");
+        let backup_manifest = fs::read(&manifest_path).expect("copy backup manifest");
+        let active_filename = w.manifest().segments[0].filename.clone();
+
+        // 2. Append 2 more records (LSNs 4 and 5) and sync(), committing all 5 records
+        for i in 4u64..=5 {
+            w.append(&commit_rec(i * 10, false)).expect("append 4..=5");
+        }
+        w.sync().expect("sync 5 records");
+        let full_five_rec_bytes =
+            fs::read(tmp.path().join(&active_filename)).expect("read 5-record active file");
+        drop(w);
+
+        // 3. Restore the older 3-record backup manifest
+        fs::write(&manifest_path, &backup_manifest).expect("restore backup manifest");
+
+        // 4. Open SegmentSet and run live compaction
+        let set = SegmentSet::open(
+            tmp.path(),
+            &schema,
+            RecoveryMode::Strict,
+            StreamingLimits::for_schema(&schema),
+            2,
+        )
+        .expect("open set against restored backup manifest");
+        assert_eq!(set.next_lsn(), 4);
+
+        let (after, report) = set
+            .compact_through_lsn(compact_before, mode, false)
+            .unwrap_or_else(|e| panic!("{label}: live compaction failed: {e}"));
+        assert!(report.applied, "{label}: compaction must apply");
+        assert_eq!(
+            report.quarantined_files.len(),
+            1,
+            "{label}: over-long active segment must be preserved in quarantine/"
+        );
+
+        let qpath = tmp.path().join(&report.quarantined_files[0]);
+        let preserved = fs::read(&qpath).unwrap_or_else(|e| {
+            panic!("{label}: missing quarantined file {}: {e}", qpath.display())
+        });
+        assert_eq!(
+            preserved, full_five_rec_bytes,
+            "{label}: quarantined file must preserve full 5-record bytes including records 4 and 5"
+        );
+
+        // Confirm all 5 records (including LSNs 4 and 5 from the lost manifest) recover cleanly
+        let recovered = recover_segment(&schema, &preserved, RecoveryMode::Strict)
+            .expect("recover preserved quarantine file");
+        assert_eq!(recovered.classification, RecoveryClassification::Clean);
+        assert_eq!(recovered.records.len(), 5);
+        assert_eq!(recovered.records[3].fields[0].1, FieldValue::U64(40));
+        assert_eq!(recovered.records[4].fields[0].1, FieldValue::U64(50));
+
+        // Verify post-compaction live set invariants
+        assert_eq!(after.next_lsn(), 4);
+        match mode {
+            CompactionMode::FullSegmentsOnly => {
+                assert!(after.segments().is_empty());
+            }
+            CompactionMode::RewriteBoundary => {
+                assert_eq!(after.first_lsn(), Some(2));
+                let live_recs: Vec<_> = after
+                    .seek_lsn(2)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(live_recs.len(), 2);
+                assert_eq!(live_recs[0].lsn, 2);
+                assert_eq!(live_recs[1].lsn, 3);
+            }
+        }
+    }
 }

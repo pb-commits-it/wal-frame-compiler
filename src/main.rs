@@ -980,7 +980,10 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             write_inspect_sarif(&mut out, stdin.lock(), bs, MAX_SEGMENT_HARD_CAP, &ip)
         } else {
             match open_input_regular_file(&ip) {
-                Ok(file) => write_inspect_sarif(&mut out, file, bs, MAX_SEGMENT_HARD_CAP, &ip),
+                Ok(file) => {
+                    let reader = BufReader::with_capacity(STREAM_BUF_BYTES, file);
+                    write_inspect_sarif(&mut out, reader, bs, MAX_SEGMENT_HARD_CAP, &ip)
+                }
                 Err(e) => Err(e),
             }
         };
@@ -1979,7 +1982,7 @@ fn cmd_segments_compact(args: &[String]) -> ExitCode {
         OutputFormat::Json => write_compaction_report_json(&mut out, &report),
         OutputFormat::Text | OutputFormat::Ndjson | OutputFormat::Sarif => writeln!(
             out,
-            "dry_run={} applied={} mode={} compact_before_lsn={} new_epoch={} new_first_lsn={:?} next_lsn={} records_removed={} records_kept={} removed_files={}",
+            "dry_run={} applied={} mode={} compact_before_lsn={} new_epoch={} new_first_lsn={:?} next_lsn={} records_removed={} records_kept={} removed_files={} quarantined_files={}",
             report.dry_run,
             report.applied,
             report.plan.mode.as_str(),
@@ -1989,7 +1992,8 @@ fn cmd_segments_compact(args: &[String]) -> ExitCode {
             report.next_lsn,
             report.plan.records_removed,
             report.plan.records_kept,
-            report.removed_files.len()
+            report.removed_files.len(),
+            report.quarantined_files.len()
         )
         .map_err(|e| WalError::new(ErrorCode::EIoWrite, format!("stdout write failed: {e}"))),
     };
