@@ -305,17 +305,30 @@ fn static_supply_chain_and_safety_gate() {
     let pkg_count = lock.lines().filter(|l| l.trim() == "[[package]]").count();
     assert_eq!(pkg_count, 1, "Cargo.lock must contain exactly 1 package");
 
-    // #![forbid(unsafe_code)] in src/lib.rs and src/main.rs, zero unsafe blocks/fn/std::net/Command in src/
+    // #![forbid(unsafe_code)] in src/lib.rs, src/main.rs, and benches/*.rs;
+    // zero unsafe blocks/fn/std::net/Command across src/ and benches/ recursively
     let lib_src = fs::read_to_string(root.join("src/lib.rs")).unwrap();
     let main_src = fs::read_to_string(root.join("src/main.rs")).unwrap();
     assert!(lib_src.contains("#![forbid(unsafe_code)]"));
     assert!(main_src.contains("#![forbid(unsafe_code)]"));
 
-    for entry in fs::read_dir(root.join("src")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
+    let mut code_files = Vec::new();
+    collect_rs_files_recursive(&root.join("src"), &mut code_files);
+    if root.join("benches").is_dir() {
+        let mut bench_files = Vec::new();
+        collect_rs_files_recursive(&root.join("benches"), &mut bench_files);
+        for bf in &bench_files {
+            let btext = fs::read_to_string(bf).unwrap();
+            assert!(
+                btext.contains("#![forbid(unsafe_code)]"),
+                "benchmark {} must declare #![forbid(unsafe_code)]",
+                bf.display()
+            );
         }
+        code_files.extend(bench_files);
+    }
+
+    for path in code_files {
         let text = fs::read_to_string(&path).unwrap();
         assert!(
             !text.contains("std::net"),
@@ -808,11 +821,49 @@ fn public_repo_hygiene_guard() {
         "encode",
         "recover",
         "inspect",
+        "repair-dry-run",
+        "diff",
+        "segments",
     ] {
         assert!(
             readme.contains(subcmd),
             "README.md must document subcommand {subcmd}"
         );
+    }
+    for svg in [
+        "assets/wal-framing-architecture.svg",
+        "assets/recovery-and-fault-matrix.svg",
+    ] {
+        assert!(readme.contains(svg), "README.md must embed SVG plate {svg}");
+    }
+
+    // Opt-in strict top-level tree allowlist (skips .git whether file or directory)
+    if std::env::var("WAL_STRICT_TREE").as_deref() == Ok("1") {
+        const ALLOWED: &[&str] = &[
+            ".git",
+            ".gitignore",
+            "Cargo.toml",
+            "Cargo.lock",
+            "LICENSE",
+            "README.md",
+            "assets",
+            "benches",
+            "scripts",
+            "src",
+            "tests",
+            "target",
+        ];
+        for entry in fs::read_dir(&root).expect("read_dir root") {
+            let name = entry
+                .expect("root entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                ALLOWED.contains(&name.as_str()),
+                "WAL_STRICT_TREE=1: unexpected top-level entry '{name}'"
+            );
+        }
     }
 
     // scripts/verify.sh exists as a regular file enforcing offline mode and root invariants
@@ -851,7 +902,7 @@ fn public_repo_hygiene_guard() {
     assert_eq!(fixtures.req("schema_vectors").as_arr().len(), 13);
     assert_eq!(fixtures.req("wal_vectors").as_arr().len(), 35);
 
-    // Scan repository docs, manifest, fixtures, script, and all src/ + tests/ Rust sources
+    // Scan repository docs, manifest, fixtures, script, SVGs, and all src/ + tests/ + benches/ Rust sources
     let mut files = vec![
         root.join("README.md"),
         root.join("Cargo.toml"),
@@ -860,6 +911,17 @@ fn public_repo_hygiene_guard() {
     ];
     collect_rs_files_recursive(&root.join("src"), &mut files);
     collect_rs_files_recursive(&root.join("tests"), &mut files);
+    if root.join("benches").is_dir() {
+        collect_rs_files_recursive(&root.join("benches"), &mut files);
+    }
+    if root.join("assets").is_dir() {
+        for entry in fs::read_dir(root.join("assets")).expect("read_dir assets") {
+            let p = entry.expect("asset entry").path();
+            if p.extension().and_then(|e| e.to_str()) == Some("svg") {
+                files.push(p);
+            }
+        }
+    }
     assert!(
         files.iter().any(|p| p.ends_with("src/lib.rs")),
         "recursive scan must include src/lib.rs"
@@ -908,6 +970,9 @@ fn cli_help_output_has_no_internal_labels() {
         "encode",
         "recover",
         "inspect",
+        "repair-dry-run",
+        "diff",
+        "segments",
         "strict",
         "tolerate-corrupt-tail",
         "CRC-32C",

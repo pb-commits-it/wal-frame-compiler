@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 580" width="1080" height="580" role="img" aria-label="wal-frame-compiler v0.2.0 Recovery Classification, repair-dry-run Decision Table, and Integrity Tiers">
+  <defs>
+    <style>
+      .bg { fill: #f8fafc; }
+      .title { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 20px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 13px; fill: #475569; }
+      .sec-title { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .th { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 12px; font-weight: 700; fill: #f8fafc; }
+      .td { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 12px; fill: #1e293b; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; fill: #0f172a; }
+      .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 8; }
+      .hdr { fill: #1e293b; }
+      .row-alt { fill: #f1f5f9; }
+      .row-ok { fill: #ecfdf5; }
+      .row-warn { fill: #fffbeb; }
+      .row-err { fill: #fef2f2; }
+      .badge-ok { fill: #059669; font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; }
+      .badge-warn { fill: #b45309; font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; }
+      .badge-err { fill: #b91c1c; font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1080" height="580"/>
+
+  <!-- Header -->
+  <text class="title" x="28" y="38">Recovery Classification, repair-dry-run Policy, and Two-Tier Integrity Matrix</text>
+  <text class="subtitle" x="28" y="59">Normative fail-closed behavior across Strict and tolerate-corrupt-tail modes, single segments, and manifested WAL sets</text>
+
+  <!-- Section 1: Recovery & repair-dry-run Decision Matrix -->
+  <rect class="card" x="28" y="80" width="1024" height="236"/>
+  <text class="sec-title" x="44" y="106">A. Recovery Classification &amp; Strictly Read-Only repair-dry-run Decision Table</text>
+
+  <rect class="hdr" x="44" y="118" width="992" height="28"/>
+  <text class="th" x="56" y="136">Classification / Event</text>
+  <text class="th" x="242" y="136">Strict Mode</text>
+  <text class="th" x="414" y="136">tolerate-corrupt-tail</text>
+  <text class="th" x="606" y="136">repair-dry-run Action</text>
+  <text class="th" x="780" y="136">WalRecordStream</text>
+  <text class="th" x="944" y="136">CLI Exit</text>
+
+  <!-- Row 1: Clean -->
+  <rect class="row-ok" x="44" y="146" width="992" height="30"/>
+  <text class="mono" x="56" y="165">Clean</text>
+  <text class="td" x="242" y="165">All frames &amp; records valid</text>
+  <text class="td" x="414" y="165">All frames &amp; records valid</text>
+  <text class="badge-ok" x="606" y="165">None (verified=true)</text>
+  <text class="td" x="780" y="165">Ok(None) clean EOF</text>
+  <text class="badge-ok" x="954" y="165">0</text>
+
+  <!-- Row 2: TornTail -->
+  <rect class="row-warn" x="44" y="176" width="992" height="32"/>
+  <text class="mono" x="56" y="196">TornTail (EOF/zero)</text>
+  <text class="td" x="242" y="196">TORN_*_EOF prefix rewind</text>
+  <text class="td" x="414" y="196">+ last-block CRC -&gt; TornTail</text>
+  <text class="badge-warn" x="606" y="196">Truncate (verified=true)</text>
+  <text class="td" x="780" y="196">Ok(None) + Summary</text>
+  <text class="badge-warn" x="954" y="196">4</text>
+
+  <!-- Row 3: CorruptTail -->
+  <rect class="row-err" x="44" y="208" width="992" height="32"/>
+  <text class="mono" x="56" y="228">CorruptTail</text>
+  <text class="td" x="242" y="228">Tail CRC / 0x05 / len&gt;blk / FSM</text>
+  <text class="td" x="414" y="228">0x05 / len&gt;blk / FSM / codec</text>
+  <text class="badge-err" x="606" y="228">Refuse (BOTH modes)</text>
+  <text class="td" x="780" y="228">Err(corruption) + poison</text>
+  <text class="badge-err" x="952" y="228">10</text>
+
+  <!-- Row 4: CorruptInterior -->
+  <rect class="row-err" x="44" y="240" width="992" height="32"/>
+  <text class="mono" x="56" y="260">CorruptInterior</text>
+  <text class="td" x="242" y="260">Any fault before non-zero tail</text>
+  <text class="td" x="414" y="260">Always fails closed</text>
+  <text class="badge-err" x="606" y="260">Refuse (ALWAYS)</text>
+  <text class="td" x="780" y="260">Err(corruption) + poison</text>
+  <text class="badge-err" x="952" y="260">11</text>
+
+  <!-- Row 5: Cap / IO -->
+  <rect class="row-alt" x="44" y="272" width="992" height="32"/>
+  <text class="mono" x="56" y="292">Cap / Path Safety</text>
+  <text class="td" x="242" y="292">E_IO_* / E_SEG_LOCKED</text>
+  <text class="td" x="414" y="292">E_IO_* / E_SEG_LOCKED</text>
+  <text class="badge-err" x="606" y="292">Refuse (zero writes)</text>
+  <text class="td" x="780" y="292">Err(limit/io) + poison</text>
+  <text class="badge-err" x="954" y="292">2</text>
+
+  <!-- Section 2: Honest Two-Tier Integrity Boundary -->
+  <rect class="card" x="28" y="334" width="1024" height="222"/>
+  <text class="sec-title" x="44" y="360">B. Two-Tier Integrity Guarantees: Raw Unmanifested Single Segment vs Manifested MANIFEST.walset</text>
+
+  <rect class="hdr" x="44" y="372" width="992" height="28"/>
+  <text class="th" x="56" y="390">Fault / Tamper Class</text>
+  <text class="th" x="342" y="390">Raw Unmanifested v0.1 Single .wal</text>
+  <text class="th" x="692" y="390">Manifested WAL Set (MANIFEST.walset)</text>
+
+  <rect class="row-ok" x="44" y="400" width="992" height="28"/>
+  <text class="td" x="56" y="418">Bit flip in type, payload, CRC, or trailer</text>
+  <text class="badge-ok" x="342" y="418">Detected (E_FRAME_CRC / NONZERO_TRAILER)</text>
+  <text class="badge-ok" x="692" y="418">Detected (E_SEG_MANIFEST_MISMATCH, exit 11)</text>
+
+  <rect class="row-alt" x="44" y="428" width="992" height="28"/>
+  <text class="td" x="56" y="446">FSM-violating swap (FIRST &lt;-&gt; LAST / MIDDLE)</text>
+  <text class="badge-ok" x="342" y="446">Detected (E_FRAME_BAD_SEQUENCE)</text>
+  <text class="badge-ok" x="692" y="446">Detected (E_SEG_MANIFEST_MISMATCH, exit 11)</text>
+
+  <rect class="row-warn" x="44" y="456" width="992" height="28"/>
+  <text class="td" x="56" y="474">Equal-length same-type swap (FULL/MIDDLE)</text>
+  <text class="badge-warn" x="342" y="474">Undetected (legacy CRC omits offset/salt)</text>
+  <text class="badge-ok" x="692" y="474">Detected (whole-file CRC + offset-0 seek CRC)</text>
+
+  <rect class="row-warn" x="44" y="484" width="992" height="28"/>
+  <text class="td" x="56" y="502">Whole-block deletion / block-0 duplication</text>
+  <text class="badge-warn" x="342" y="502">Undetected on standalone unmanifested file</text>
+  <text class="badge-ok" x="692" y="502">Detected (file_bytes, record_count, CRC-32C)</text>
+
+  <rect class="row-warn" x="44" y="512" width="992" height="28"/>
+  <text class="td" x="56" y="530">Cross-WAL segment transplant / active short read</text>
+  <text class="badge-warn" x="342" y="530">N/A (no set_id or committed prefix length)</text>
+  <text class="badge-ok" x="692" y="530">Detected (E_SEG_MANIFEST_MISMATCH, exit 11)</text>
+</svg>

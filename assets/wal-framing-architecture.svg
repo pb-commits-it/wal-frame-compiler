@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 560" width="1080" height="560" role="img" aria-label="wal-frame-compiler v0.2.0 WAL Framing and Manifested Segment Architecture">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+    <style>
+      .bg { fill: #f8fafc; }
+      .title { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 20px; font-weight: 700; fill: #0f172a; }
+      .subtitle { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 13px; fill: #475569; }
+      .box-title { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 14px; font-weight: 700; fill: #0f172a; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; fill: #1e293b; }
+      .small { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 11.5px; fill: #334155; }
+      .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; rx: 8; }
+      .card-accent { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.75; rx: 8; }
+      .card-emerald { fill: #ecfdf5; stroke: #059669; stroke-width: 1.75; rx: 8; }
+      .card-amber { fill: #fffbeb; stroke: #d97706; stroke-width: 1.75; rx: 8; }
+      .line { stroke: #334155; stroke-width: 1.75; fill: none; marker-end: url(#arrow); }
+      .pill { fill: #e2e8f0; rx: 4; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="1080" height="560"/>
+
+  <!-- Header -->
+  <text class="title" x="28" y="38">wal-frame-compiler v0.2.0 — Framing, Zero-Copy Streaming, and Manifested WAL Set Architecture</text>
+  <text class="subtitle" x="28" y="59">Stdlib-only Rust (edition 2021, MSRV 1.85, #![forbid(unsafe_code)], zero external crates) · RocksDB legacy Castagnoli CRC-32C framing</text>
+
+  <!-- Row 1: Schema -> Canonical Envelope -> Fixed-Block Framing -->
+  <rect class="card" x="28" y="84" width="220" height="142"/>
+  <text class="box-title" x="42" y="108">1. Schema Compiler</text>
+  <text class="mono" x="42" y="130">.walschema LL(1) DSL</text>
+  <text class="small" x="42" y="150">• 8 field types, &lt;= 128 records</text>
+  <text class="small" x="42" y="168">• 15 DSL + 52 Rust keywords</text>
+  <text class="small" x="42" y="186">• Canonical normalizer + CRC</text>
+  <text class="small" x="42" y="204">• Emits #![forbid(unsafe_code)]</text>
+
+  <line class="line" x1="248" y1="155" x2="282" y2="155"/>
+
+  <rect class="card" x="284" y="84" width="250" height="142"/>
+  <text class="box-title" x="298" y="108">2. Canonical Logical Codec</text>
+  <rect class="pill" x="298" y="118" width="222" height="24"/>
+  <text class="mono" x="306" y="134">[ver:u16][tag:u8][flags:0]</text>
+  <text class="small" x="298" y="160">• Strict 1-to-1 LE wire bijection</text>
+  <text class="small" x="298" y="178">• Bounded varlen check before alloc</text>
+  <text class="small" x="298" y="196">• Zero-copy BorrowedLogical&lt;'a&gt;</text>
+  <text class="small" x="298" y="214">• Exact-capacity field descriptors</text>
+
+  <line class="line" x1="534" y1="155" x2="568" y2="155"/>
+
+  <rect class="card-accent" x="570" y="84" width="482" height="142"/>
+  <text class="box-title" x="584" y="108">3. Fixed-Block RocksDB Legacy Framing (32 B .. 64 KiB)</text>
+  <rect class="pill" x="584" y="118" width="454" height="26"/>
+  <text class="mono" x="594" y="135">[masked_crc32c:u32 LE] [len:u16 LE] [type:u8] [payload: len B]</text>
+  <text class="small" x="584" y="162">• Castagnoli poly 0x82F63B78 over [type] || payload; mask rot_r(15) + 0xA282EAD8</text>
+  <text class="small" x="584" y="180">• Fragment FSM: FULL(1) | FIRST(2) -&gt; MIDDLE(3)* -&gt; LAST(4)</text>
+  <text class="small" x="584" y="198">• Lazy &lt;7 B zero trailer before next record; exact leftover == 7 emits 0-byte FIRST</text>
+  <text class="small" x="584" y="216">• Physical block-bounds check always precedes EOF truncation check</text>
+
+  <!-- Arrow down from Framing to Manifested WAL Set & Streaming Reader -->
+  <line class="line" x1="700" y1="226" x2="700" y2="262"/>
+  <line class="line" x1="360" y1="226" x2="360" y2="262"/>
+
+  <!-- Row 2 Left: Zero-Copy Streaming Engine -->
+  <rect class="card-emerald" x="28" y="264" width="470" height="148"/>
+  <text class="box-title" x="42" y="288">4. Zero-Copy Streaming Engine (O(block_size + max_record_bytes))</text>
+  <text class="mono" x="42" y="310">FrameStreamReader&lt;R&gt;  ·  WalRecordStream&lt;'s, R&gt;  ·  OwnedWalRecordIter</text>
+  <text class="small" x="42" y="330">• Single reusable block_size window (&lt;= 64 KiB) + capped reassembly buffer</text>
+  <text class="small" x="42" y="348">• Handles 1-byte trickle reads and EINTR retries; mid-block from_offset()</text>
+  <text class="small" x="42" y="366">• Fail-closed terminal Err(WalError) + stream poison on CorruptTail / CorruptInterior</text>
+  <text class="small" x="42" y="384">• 100% parity with in-memory recover_segment (including empty-MIDDLE chains)</text>
+  <text class="small" x="42" y="402">• Verified under ulimit -v 160 MiB on lazy 60 MiB stream (naive path OOM-aborts)</text>
+
+  <!-- Row 2 Right: Manifested Multi-File Segment Set -->
+  <rect class="card-amber" x="526" y="264" width="526" height="148"/>
+  <text class="box-title" x="540" y="288">5. Manifested Multi-File WAL Set (MANIFEST.walset)</text>
+  <text class="mono" x="540" y="310">seg-&lt;seq:06&gt;-lsn-&lt;base_lsn:020&gt;.wal  +  MANIFEST.walset  +  .walset.lock</text>
+  <text class="small" x="540" y="330">• Single atomic commit: seg temp -&gt; fsync -&gt; rename -&gt; dir fsync -&gt; manifest -&gt; dir fsync</text>
+  <text class="small" x="540" y="348">• Per-set set_id, monotonic epoch, strictly non-decreasing next_lsn, uniform next_seq</text>
+  <text class="small" x="540" y="366">• Sealed exact CRC/len/count + active committed-prefix Read::take(file_bytes) check</text>
+  <text class="small" x="540" y="384">• Sparse LSN index seek_lsn() with (dev, ino) + boundary + offset-0 running CRC checks</text>
+  <text class="small" x="540" y="402">• Host+PID stale-lock guard; dropped tails &amp; unreferenced files preserved in quarantine/</text>
+
+  <!-- Arrows down to Row 3: Diagnostics & CLI -->
+  <line class="line" x1="260" y1="412" x2="260" y2="444"/>
+  <line class="line" x1="790" y1="412" x2="790" y2="444"/>
+
+  <!-- Row 3: CLI Diagnostics, SARIF 2.1.0, Oracle & Benchmarks -->
+  <rect class="card" x="28" y="446" width="1024" height="90"/>
+  <text class="box-title" x="42" y="470">6. CLI Subcommands, Deterministic SARIF 2.1.0 Diagnostics, Clean-Room Oracle &amp; Offline Benches</text>
+  <text class="mono" x="42" y="492">validate-schema | emit-rust | encode | recover | inspect | repair-dry-run | diff | segments (inspect|seek|compact)</text>
+  <text class="small" x="42" y="514">• RFC 3986 percent-encoded SARIF 2.1.0 URIs (zero path canonicalization, lex-sorted rules[]) · Two-pass atomic segments seek</text>
+  <text class="small" x="42" y="530">• Independent bitwise CRC-32C recovery oracle · 9-op deterministic fault injector · 2,500-case fuzz suite · Offline frame_throughput bench</text>
+</svg>
