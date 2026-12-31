@@ -839,3 +839,51 @@ fn missing_repair_refuse_corrupt_mutant_goes_red() {
     );
     assert_eq!(red_tail.stdout_json().req("action").as_str(), "truncate");
 }
+
+#[test]
+fn fuzz_campaign_discriminates_permissive_interior_and_skip_crc_mutants() {
+    use wal_frame_compiler::codec::{encode_logical_record, FieldValue, RecordInput};
+    use wal_frame_compiler::fault_inject::run_fault_campaign;
+    use wal_frame_compiler::framing::WalEncoder;
+    use wal_frame_compiler::schema::parse_and_validate_schema;
+
+    let schema = parse_and_validate_schema(&fixture_schema("SCH-V01")).expect("SCH-V01");
+    let mut enc = WalEncoder::from_schema(&schema);
+    for i in 1u64..=12 {
+        let p = encode_logical_record(
+            &schema,
+            &RecordInput {
+                record_name: "Commit".to_string(),
+                fields: vec![
+                    ("tx_id".to_string(), FieldValue::U64(i)),
+                    ("durable".to_string(), FieldValue::Bool(i % 2 == 0)),
+                ],
+            },
+        )
+        .expect("encode");
+        enc.push_logical_record(&p).expect("push");
+    }
+    let baseline = enc.finish();
+    let seed = 0x5741_4C56_3032_465A;
+
+    // Production path passes GREEN
+    run_fault_campaign(&schema, &baseline, seed, 60).expect("green fault campaign");
+
+    // PermissiveInteriorCorrupt mutant MUST go RED
+    let red_perm = with_mutant(Mutant::PermissiveInteriorCorrupt, || {
+        run_fault_campaign(&schema, &baseline, seed, 60)
+    });
+    assert!(
+        red_perm.is_err(),
+        "PermissiveInteriorCorrupt mutant must be caught by 3-way equivalence campaign"
+    );
+
+    // SkipCrcVerify mutant MUST go RED
+    let red_crc = with_mutant(Mutant::SkipCrcVerify, || {
+        run_fault_campaign(&schema, &baseline, seed, 60)
+    });
+    assert!(
+        red_crc.is_err(),
+        "SkipCrcVerify mutant must be caught by 3-way equivalence campaign"
+    );
+}
